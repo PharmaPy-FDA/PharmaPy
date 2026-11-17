@@ -50,7 +50,7 @@ dependencies = [
 
 [project.optional-dependencies]
 assimulo = [
-    "cython>=0.29,<3",
+    "cython>=0.29,<4",
 ]
 test = [
     "pytest",
