@@ -28,3 +28,11 @@ Evaporators
    :members:
    :undoc-members:
    :show-inheritance:
+
+Feeders
+==============
+
+.. automodule:: PharmaPy.Feeders
+   :members:
+   :undoc-members:
+   :show-inheritance:
