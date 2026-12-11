@@ -26,9 +26,9 @@ SOLVER_METHOD = 'BDF'
 # a 1000 s discharge), and the solution stays within 2e-8 of the closed form
 # at a constant feed factor.
 SOLVER_RTOL = 1e-8
-# Default absolute tolerance of the hopper mass [kg] and of the integral
-# term [rev/s]. Design choice: far below the hopper masses and screw speeds
-# of a feeder, so that the relative tolerance governs.
+# Default absolute tolerance of the hopper and refilled masses [kg] and of
+# the integral term [rev/s]. Design choice: far below the hopper masses and
+# screw speeds of a feeder, so that the relative tolerance governs.
 SOLVER_ATOL = 1e-10
 
 
@@ -226,7 +226,7 @@ class LossInWeightFeeder:
 
         u = (Kp * F_set + I) / (1 + Kp * ff(W))
         F = ff(W) * u
-        dW/dt = -F
+        dW/dt = F_refill - F
         dI/dt = Ki * (F_set - F)
 
     with ``W`` the hopper mass [kg], ``I`` the integral term of the
@@ -234,10 +234,16 @@ class LossInWeightFeeder:
     mass flow [kg/s] and ``ff`` the feed factor [kg/rev]. The first line is
     the solution of the control law ``u = Kp * (F_set - ff * u) + I``.
 
+    With a refill, powder enters at the constant ``refill_mass_flow`` from
+    the time the hopper mass falls to ``refill_start_mass`` until it rises
+    to ``refill_stop_mass``; ``F_refill`` is zero otherwise, and always
+    zero without a refill.
+
     Assumptions: the controller sees the delivered mass flow without noise
-    or delay, the screw follows the commanded speed at once, the screw speed
-    is not limited, and the powder leaves with the composition, temperature
-    and size distribution of the charge.
+    or delay, also during a refill; the screw follows the commanded speed at
+    once; the screw speed is not limited; the refill is the powder of the
+    charge; and the powder leaves with the composition, temperature and
+    size distribution of the charge.
 
     Parameters
     ----------
@@ -251,13 +257,25 @@ class LossInWeightFeeder:
         [rev/s] per unit of mass-flow error [kg/s].
     integral_gain : float
         Controller gain ``Ki`` [rev/(kg s)], positive.
+    refill_start_mass : float, optional
+        Hopper mass at or below which the refill runs [kg], positive. Give
+        the three refill settings together; without them the hopper is not
+        refilled.
+    refill_stop_mass : float, optional
+        Hopper mass at or above which the refill stops [kg], greater than
+        ``refill_start_mass``.
+    refill_mass_flow : float, optional
+        Mass flow of powder into the hopper during a refill [kg/s],
+        positive.
 
     Raises
     ------
     PharmaPyTypeError
         If ``feed_factor`` is not a ``FeedFactor``.
     PharmaPyValueError
-        If the setpoint or a gain is not finite or is out of range.
+        If the setpoint, a gain or a refill setting is not finite or is out
+        of range, only some of the refill settings are given, or
+        ``refill_stop_mass`` does not exceed ``refill_start_mass``.
 
     Notes
     -----
@@ -272,11 +290,20 @@ class LossInWeightFeeder:
     Comput. Chem. Eng. 209:109593) is a discrete one sampled every second;
     its proportional and integral gains are 180 rev/kg and 300 rev/(kg s)
     in the units used here.
+
+    That paper adds the refill at once: 2.0 kg when the hopper falls to
+    2.5 kg. Here the refill is a flow, so the hopper mass stays continuous;
+    a large ``refill_mass_flow`` approaches the refill of the paper. The
+    mass a refill adds exceeds the difference of the two masses by what the
+    screw delivers while it lasts.
     """
 
     def __init__(self, feed_factor: FeedFactor, mass_flow_setpoint: float,
-                 proportional_gain: float, integral_gain: float) -> None:
-        """Store the feed factor law and the controller settings.
+                 proportional_gain: float, integral_gain: float,
+                 refill_start_mass: Optional[float] = None,
+                 refill_stop_mass: Optional[float] = None,
+                 refill_mass_flow: Optional[float] = None) -> None:
+        """Store the feed factor law, the controller and the refill.
 
         See the class docstring for the parameters and their units.
         """
@@ -292,7 +319,30 @@ class LossInWeightFeeder:
         self.integral_gain = _require_finite(
             'integral_gain', integral_gain)  # [rev/(kg s)]
 
+        refill = {'refill_start_mass': refill_start_mass,
+                  'refill_stop_mass': refill_stop_mass,
+                  'refill_mass_flow': refill_mass_flow}
+        given = [name for name, value in refill.items() if value is not None]
+        if given and len(given) < len(refill):
+            raise PharmaPyValueError(
+                'Give the three refill settings together or none of them; '
+                f'got only {", ".join(given)}.')
+        if given:
+            refill = {name: _require_finite(name, value)
+                      for name, value in refill.items()}
+            if refill['refill_stop_mass'] <= refill['refill_start_mass']:
+                raise PharmaPyValueError(
+                    f"'refill_stop_mass' ({refill['refill_stop_mass']:g} kg)"
+                    " must exceed 'refill_start_mass' "
+                    f"({refill['refill_start_mass']:g} kg).")
+
+        self.refill_start_mass = refill['refill_start_mass']  # [kg] or None
+        self.refill_stop_mass = refill['refill_stop_mass']  # [kg] or None
+        self.refill_mass_flow = refill['refill_mass_flow']  # [kg/s] or None
+
         self.integral_term = 0.0  # [rev/s], controller state
+        self.refilled_mass = 0.0  # [kg], added by refills since the start
+        self.refilling = False  # whether a refill is running
         self.elapsed_time = 0.0  # [s]
         self._Phases = None
 
@@ -363,13 +413,15 @@ class LossInWeightFeeder:
 
         Notes
         -----
-        Differential states are the hopper mass [kg] and the integral term
-        of the controller [rev/s]. The feed factor [kg/rev], the screw speed
-        [rev/s] and the delivered mass flow [kg/s] are functions of them.
+        Differential states are the hopper mass [kg], the integral term of
+        the controller [rev/s] and the mass that refills have added [kg].
+        The feed factor [kg/rev], the screw speed [rev/s] and the delivered
+        mass flow [kg/s] are functions of the first two.
         """
         self.states_di = {
             'mass': {'type': 'diff', 'dim': 1, 'units': 'kg'},
-            'integral_term': {'type': 'diff', 'dim': 1, 'units': 'rev/s'}}
+            'integral_term': {'type': 'diff', 'dim': 1, 'units': 'rev/s'},
+            'refilled_mass': {'type': 'diff', 'dim': 1, 'units': 'kg'}}
         self.fstates_di = {
             'feed_factor': {'type': 'alg', 'dim': 1, 'units': 'kg/rev'},
             'screw_speed': {'type': 'alg', 'dim': 1, 'units': 'rev/s'},
@@ -410,7 +462,8 @@ class LossInWeightFeeder:
 
         return feed_factor, screw_speed, mass_flow
 
-    def unit_model(self, time: float, states: np.ndarray) -> np.ndarray:
+    def unit_model(self, time: float, states: np.ndarray,
+                   refilling: bool = False) -> np.ndarray:
         """Evaluate the hopper mass balance and the controller integral.
 
         Parameters
@@ -418,21 +471,90 @@ class LossInWeightFeeder:
         time : float
             Time [s]. The model does not depend on it explicitly.
         states : numpy.ndarray
-            Hopper mass [kg] and integral term [rev/s], shape (2,).
+            Hopper mass [kg], integral term [rev/s] and refilled mass [kg],
+            shape (3,).
+        refilling : bool, optional
+            Whether a refill is running.
 
         Returns
         -------
         numpy.ndarray
-            Rate of the hopper mass [kg/s] and of the integral term
-            [rev/s**2], shape (2,).
+            Rate of the hopper mass [kg/s], of the integral term [rev/s**2]
+            and of the refilled mass [kg/s], shape (3,).
         """
-        mass, integral_term = states  # [kg], [rev/s]
+        mass, integral_term, _ = states  # [kg], [rev/s], [kg]
         _, _, mass_flow = self._delivery(mass, integral_term)  # [kg/s]
 
         integral_rate = self.integral_gain * (
             self.mass_flow_setpoint - mass_flow)  # [rev/s**2]
+        refill_flow = self.refill_mass_flow if refilling else 0.0  # [kg/s]
 
-        return np.array([-mass_flow, integral_rate])
+        return np.array([refill_flow - mass_flow, integral_rate,
+                         refill_flow])
+
+    def _refill_mode(self, mass: float, refilling: bool) -> bool:
+        """Decide whether a refill runs at the start of a solve.
+
+        Parameters
+        ----------
+        mass : float
+            Hopper mass [kg].
+        refilling : bool
+            Whether a refill was running when the last solve ended.
+
+        Returns
+        -------
+        bool
+            True at or below ``refill_start_mass``, False at or above
+            ``refill_stop_mass`` and without a refill, and ``refilling``
+            between the two masses.
+        """
+        if self.refill_mass_flow is None or mass >= self.refill_stop_mass:
+            return False
+
+        return bool(refilling or mass <= self.refill_start_mass)
+
+    def _switch_events(self, refilling: bool) -> list:
+        """Build the events that end a solver segment.
+
+        Parameters
+        ----------
+        refilling : bool
+            Whether a refill runs in the segment.
+
+        Returns
+        -------
+        list of callable
+            Functions of time [s], the states and the refill flag that
+            return a mass [kg] and cross zero when the hopper is empty and,
+            with a refill, when the hopper mass reaches the mass that
+            switches the refill: rising to ``refill_stop_mass`` during a
+            refill, falling to ``refill_start_mass`` otherwise.
+        """
+        def hopper_mass(time: float, states: np.ndarray,
+                        refilling: bool) -> float:
+            """Return the hopper mass [kg], which is zero when empty."""
+            return states[0]
+
+        hopper_mass.terminal = True
+        hopper_mass.direction = -1.0
+        events = [hopper_mass]
+
+        if self.refill_mass_flow is not None:
+            switch_mass = (self.refill_stop_mass if refilling
+                           else self.refill_start_mass)  # [kg]
+
+            def refill_switch(time: float, states: np.ndarray,
+                              refilling: bool) -> float:
+                """Return the hopper mass above the switching mass [kg]."""
+                return states[0] - switch_mass
+
+            # A segment starts on the far side of its switching mass, so
+            # the first crossing in either direction is the switch.
+            refill_switch.terminal = True
+            events.append(refill_switch)
+
+        return events
 
     def _solve_times(self, runtime: Optional[float],
                      time_grid: Optional[Sequence[float]]
@@ -504,15 +626,16 @@ class LossInWeightFeeder:
         rtol : float, optional
             Relative tolerance of both states [-].
         atol : float, optional
-            Absolute tolerance of the hopper mass [kg] and of the integral
-            term [rev/s].
+            Absolute tolerance of the hopper mass [kg], of the integral term
+            [rev/s] and of the refilled mass [kg].
 
         Returns
         -------
         time : numpy.ndarray
             Reported times [s], shape (num_times,).
         states : numpy.ndarray
-            Hopper mass [kg] and integral term [rev/s], shape (num_times, 2).
+            Hopper mass [kg], integral term [rev/s] and refilled mass [kg],
+            shape (num_times, 3).
 
         Raises
         ------
@@ -526,11 +649,15 @@ class LossInWeightFeeder:
 
         Notes
         -----
-        The final hopper mass, integral term and time become the initial
-        conditions of the next call. Invalid arguments, an empty hopper and
-        a solver failure raise before anything is published, so the feeder
-        is left as it was. A zero duration reports the current state without
-        integrating.
+        The final states, the time and whether a refill is running become
+        the initial conditions of the next call. Invalid arguments, an empty
+        hopper and a solver failure raise before anything is published, so
+        the feeder is left as it was. A zero duration reports the current
+        state without integrating.
+
+        The solver stops and restarts where a refill starts or stops. The
+        states are continuous there and the hopper mass changes slope; with
+        ``runtime`` those times are among the reported ones.
         """
         if self._Phases is None:
             raise PharmaPySpecificationError(
@@ -539,42 +666,59 @@ class LossInWeightFeeder:
 
         report_times, final_time = self._solve_times(runtime, time_grid)
         rtol = _require_finite('rtol', rtol)  # [-]
-        atol = _require_finite('atol', atol)  # [kg] and [rev/s]
+        atol = _require_finite('atol', atol)  # [kg], [rev/s], [kg]
 
-        start_time = self.elapsed_time  # [s]
-        states_init = np.array(
-            [self.Solid_1.mass, self.integral_term])  # [kg], [rev/s]
+        segment_start = self.elapsed_time  # [s]
+        segment_states = np.array(
+            [self.Solid_1.mass, self.integral_term,
+             self.refilled_mass])  # [kg], [rev/s], [kg]
+        refilling = self._refill_mode(segment_states[0], self.refilling)
 
-        if final_time == start_time:
-            time = np.array([start_time])  # [s]
-            states = states_init[np.newaxis, :]
+        if final_time == segment_start:
+            times = [np.array([segment_start])]  # [s]
+            rows = [segment_states[np.newaxis, :]]
         else:
-            def hopper_mass(time: float, states: np.ndarray) -> float:
-                """Return the hopper mass [kg], which is zero when empty."""
-                return states[0]
+            times, rows = [], []
 
-            hopper_mass.terminal = True
-            hopper_mass.direction = -1.0
-
+        remaining = report_times  # [s], not yet reported
+        while segment_start < final_time:
             solution = solve_ivp(
-                self.unit_model, (start_time, final_time), states_init,
-                method=SOLVER_METHOD, t_eval=report_times,
-                events=hopper_mass, rtol=rtol, atol=atol)
+                self.unit_model, (segment_start, final_time), segment_states,
+                method=SOLVER_METHOD, t_eval=remaining,
+                events=self._switch_events(refilling), args=(refilling,),
+                rtol=rtol, atol=atol)
 
-            if solution.status == 1:
+            if solution.status == -1:
+                raise RuntimeError(
+                    'The feeder integration failed: ' + solution.message)
+            if solution.t_events[0].size > 0:
                 raise PharmaPyValueError(
                     f'The hopper runs empty at {solution.t_events[0][0]:g} s,'
                     f' before the end of the solve at {final_time:g} s. '
-                    'Charge more powder, lower the mass-flow setpoint or '
-                    'shorten the run.')
-            if not solution.success:
-                raise RuntimeError(
-                    'The feeder integration failed: ' + solution.message)
+                    'Charge more powder, lower the mass-flow setpoint, '
+                    'shorten the run or refill the hopper faster.')
 
-            time = solution.t  # [s]
-            states = solution.y.T  # [kg], [rev/s]
+            # Without reporting times, a segment starts with the row that
+            # ended the one before it.
+            repeated = 1 if remaining is None and times else 0
+            times.append(solution.t[repeated:])  # [s]
+            rows.append(solution.y.T[repeated:])  # [kg], [rev/s], [kg]
+
+            if solution.status == 0:
+                break
+
+            # A refill started or stopped: restart from that state.
+            segment_start = float(solution.t_events[1][0])  # [s]
+            segment_states = solution.y_events[1][0]  # [kg], [rev/s], [kg]
+            refilling = not refilling
+            if remaining is not None:
+                remaining = remaining[remaining > segment_start]  # [s]
+
+        time = np.concatenate(times)  # [s]
+        states = np.concatenate(rows)  # [kg], [rev/s], [kg]
 
         self.retrieve_results(time, states)
+        self.refilling = refilling
 
         return time, states
 
@@ -586,13 +730,15 @@ class LossInWeightFeeder:
         time : numpy.ndarray
             Reported times [s], shape (num_times,).
         states : numpy.ndarray
-            Hopper mass [kg] and integral term [rev/s], shape (num_times, 2).
+            Hopper mass [kg], integral term [rev/s] and refilled mass [kg],
+            shape (num_times, 3).
 
         Notes
         -----
-        ``result`` and ``outputs`` hold the profiles of this segment: the
-        two states, the feed factor [kg/rev], the screw speed [rev/s] and
-        the mass flow [kg/s]. The hopper powder takes the final mass, and
+        ``result`` and ``outputs`` hold the profiles of this solve: the
+        three states, the feed factor [kg/rev], the screw speed [rev/s] and
+        the mass flow [kg/s]. The refilled mass counts from the first solve
+        of the feeder. The hopper powder takes the final mass, and
         ``Outlet`` is a ``SolidStream`` with the final mass flow and the
         composition, temperature and pressure of the charge. A size
         distribution of the charge [#/um] is scaled to the mass left in the
@@ -601,11 +747,13 @@ class LossInWeightFeeder:
         """
         mass = states[:, 0]  # [kg]
         integral_term = states[:, 1]  # [rev/s]
+        refilled_mass = states[:, 2]  # [kg]
         feed_factor, screw_speed, mass_flow = self._delivery(
             mass, integral_term)  # [kg/rev], [rev/s], [kg/s]
 
         profiles = {'time': time, 'mass': mass,
                     'integral_term': integral_term,
+                    'refilled_mass': refilled_mass,
                     'feed_factor': feed_factor, 'screw_speed': screw_speed,
                     'mass_flow': mass_flow}
         self.result = DynamicResult(self.states_di, self.fstates_di,
@@ -632,6 +780,7 @@ class LossInWeightFeeder:
             powder.updatePhase(mass=final_mass)
 
         self.integral_term = float(integral_term[-1])  # [rev/s]
+        self.refilled_mass = float(refilled_mass[-1])  # [kg]
         self.elapsed_time = float(time[-1])  # [s]
 
         self.Outlet = SolidStream(

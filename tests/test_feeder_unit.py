@@ -239,7 +239,10 @@ def test_constant_feed_factor_follows_first_order_response(path):
     expected = _constant_case(time_grid)
     assert expected['time_constant'] == pytest.approx(9.690909, rel=1e-6)
     np.testing.assert_array_equal(time, time_grid)
-    assert states.shape == (5, 2)
+    assert states.shape == (5, 3)
+    # Nothing is refilled without refill settings.
+    np.testing.assert_array_equal(states[:, 2], np.zeros(5))
+    np.testing.assert_array_equal(feeder.result.refilled_mass, np.zeros(5))
     np.testing.assert_allclose(states[:, 0], expected['mass'],
                                rtol=SOLVER_RTOL)
     np.testing.assert_allclose(states[:, 1], expected['integral_term'],
@@ -447,7 +450,8 @@ def test_size_distribution_follows_hopper_and_outlet(path):
 def test_zero_runtime_reports_current_state(path):
     feeder = _constant_feeder(path)
     feeder.solve_unit(runtime=12.0)
-    state = (feeder.Solid_1.mass, feeder.integral_term)  # [kg], [rev/s]
+    # Hopper mass [kg], integral term [rev/s] and refilled mass [kg].
+    state = (feeder.Solid_1.mass, feeder.integral_term, 0.0)
 
     time, states = feeder.solve_unit(runtime=0.0)
 
