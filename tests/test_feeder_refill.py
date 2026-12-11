@@ -320,6 +320,22 @@ def test_switch_times_are_reported_once(path):
                                                          rel=SOLVER_RTOL)
 
 
+def test_refill_between_two_reporting_times_is_solved(path):
+    feeder = _constant_feeder(path)
+    # Times [s] that skip both refills, which last about 8 s each.
+    time_grid = np.array([0.0, 50.0, 150.0, END_TIME])
+
+    time, states = feeder.solve_unit(time_grid=time_grid)
+
+    mass, refilled, switches = _hand_cycle(time_grid)
+    assert switches[0] > 50.0 and switches[1] < 150.0 < switches[2]
+    np.testing.assert_array_equal(time, time_grid)
+    assert states.shape == (4, 3)
+    np.testing.assert_allclose(states[:, 0], mass, rtol=SOLVER_RTOL)
+    np.testing.assert_allclose(states[:, 2], refilled, rtol=SOLVER_RTOL,
+                               atol=1e-12)
+
+
 def test_paper_refill_starts_and_slows_the_screw_as_in_fig_4(path):
     """Fig. 4 of Shahab et al. (2026): the first refill of the excipient.
 

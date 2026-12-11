@@ -698,11 +698,17 @@ class LossInWeightFeeder:
                     'Charge more powder, lower the mass-flow setpoint, '
                     'shorten the run or refill the hopper faster.')
 
+            # solve_ivp returns empty lists, not arrays, for a segment
+            # that holds none of the reporting times.
+            segment_times = np.asarray(solution.t, dtype=float)  # [s]
+            segment_rows = np.asarray(solution.y, dtype=float).reshape(
+                segment_states.size, -1).T  # [kg], [rev/s], [kg]
+
             # Without reporting times, a segment starts with the row that
             # ended the one before it.
             repeated = 1 if remaining is None and times else 0
-            times.append(solution.t[repeated:])  # [s]
-            rows.append(solution.y.T[repeated:])  # [kg], [rev/s], [kg]
+            times.append(segment_times[repeated:])
+            rows.append(segment_rows[repeated:])
 
             if solution.status == 0:
                 break
