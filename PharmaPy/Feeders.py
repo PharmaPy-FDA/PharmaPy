@@ -6,13 +6,15 @@ the screw speed is in [rev/s]. The feed factor depends on the powder mass
 in the hopper, which consolidates the powder entering the screw.
 """
 
+from copy import deepcopy
 from typing import Optional, Sequence, Tuple, Union
 
 import numpy as np
 from scipy.integrate import solve_ivp
 
 from PharmaPy.CrystallizationKernels import STANDARD_GRAVITY
-from PharmaPy.Errors import (PharmaPySpecificationError, PharmaPyTypeError,
+from PharmaPy.Errors import (PharmaPyNonImplementedError,
+                             PharmaPySpecificationError, PharmaPyTypeError,
                              PharmaPyValueError)
 from PharmaPy.Phases import SolidPhase, classify_phases
 from PharmaPy.Results import DynamicResult
@@ -313,6 +315,12 @@ class LossInWeightFeeder:
     screw delivers while it lasts. The controller of that paper acts
     through the refill, which is the default here; holding the screw speed
     is an addition.
+
+    In a ``SimulationExec`` flowsheet the feeder is a source unit. Raw
+    material accounting reports the charge as the initial holdup and the
+    powder added by refills as the raw inlet ``Inlet``. The feeder takes no
+    inlet stream, and it does not yet publish the outlet profiles that a
+    downstream unit reads.
     """
 
     def __init__(self, feed_factor: FeedFactor, mass_flow_setpoint: float,
@@ -374,6 +382,10 @@ class LossInWeightFeeder:
         self.held_screw_speed = None  # [rev/s] while a refill holds it
         self.elapsed_time = 0.0  # [s]
         self._Phases = None
+        self._refill_powder = None
+
+        # Read by SimulationExec for its reports.
+        self.oper_mode = 'Continuous'
 
         self.nomenclature()
 
@@ -400,6 +412,36 @@ class LossInWeightFeeder:
             'mass_flow_setpoint', setpoint, strict=False)  # [kg/s]
 
     @property
+    def Inlet(self) -> Optional[SolidPhase]:
+        """Powder that refills have added, as an amount [kg], or None.
+
+        ``SimulationExec`` accounts it as a raw material. It has the
+        composition, temperature and pressure of the charge, and is None
+        until a refill has added powder.
+        """
+        return self._refill_powder
+
+    @Inlet.setter
+    def Inlet(self, inlet: object) -> None:
+        """Refuse an inlet stream.
+
+        Parameters
+        ----------
+        inlet : object
+            Any object.
+
+        Raises
+        ------
+        PharmaPyNonImplementedError
+            Always: the hopper is charged through ``Phases`` and refilled
+            through the refill settings.
+        """
+        raise PharmaPyNonImplementedError(
+            'LossInWeightFeeder takes no inlet stream: charge the hopper '
+            "through 'Phases' and refill it through the refill settings; got "
+            f'{type(inlet).__name__}.')
+
+    @property
     def Phases(self) -> Optional[list]:
         """Powder charge of the hopper, as a one-entry list, or None."""
         return self._Phases
@@ -421,6 +463,12 @@ class LossInWeightFeeder:
             refused because its mass is a flow [kg/s].
         PharmaPyValueError
             If the powder mass is not finite and positive.
+
+        Notes
+        -----
+        A deep copy of the charge is kept as ``__original_phase__``, the
+        initial holdup that ``SimulationExec.get_holdup`` reports as a raw
+        material; its volume [m**3] is the mass over the solid density.
         """
         phases = list(phase) if isinstance(phase, (list, tuple)) else [phase]
 
@@ -436,6 +484,13 @@ class LossInWeightFeeder:
 
         self._Phases = phases
         classify_phases(self)
+
+        charge = deepcopy(phases[0])
+        if not hasattr(charge, 'vol'):
+            # A phase built from its composition gains a volume with its
+            # mass, which the raw material table reads.
+            charge.updatePhase(mass=charge.mass)
+        self.__original_phase__ = charge
 
     def nomenclature(self) -> None:
         """Declare the states and the quantities derived from them.
@@ -458,6 +513,15 @@ class LossInWeightFeeder:
 
         self.name_states = list(self.states_di)
         self.dim_states = [entry['dim'] for entry in self.states_di.values()]
+
+    def flatten_states(self) -> None:
+        """Do nothing: ``result`` already holds one array per profile.
+
+        Notes
+        -----
+        ``SimulationExec.SolveFlowsheet`` calls ``flatten_states`` on every
+        solved unit outside ``PharmaPy.Containers``.
+        """
 
     def _delivery(self, mass: Union[float, np.ndarray],
                   integral_term: Union[float, np.ndarray]
@@ -851,10 +915,11 @@ class LossInWeightFeeder:
         the mass flow [kg/s]. The refilled mass counts from the first solve
         of the feeder. The hopper powder takes the final mass, and
         ``Outlet`` is a ``SolidStream`` with the final mass flow and the
-        composition, temperature and pressure of the charge. A size
+        composition, temperature and pressure of the charge; its volume
+        flow [m**3/s] is the mass flow over the solid density. A size
         distribution of the charge [#/um] is scaled to the mass left in the
         hopper and carried to the outlet as a number rate [#/um/s] with the
-        same shape.
+        same shape. ``Inlet`` becomes the powder that refills have added.
         """
         mass = states[:, 0]  # [kg]
         integral_term = states[:, 1]  # [rev/s]
@@ -898,3 +963,17 @@ class LossInWeightFeeder:
             powder.path_data, temp=powder.temp, pres=powder.pres,
             mass_flow=final_flow, mass_frac=powder.mass_frac.copy(),
             temp_ref=powder.temp_ref, **size_distribution)
+        if not hasattr(self.Outlet, 'vol'):
+            # A stream built from its composition gains a volume flow with
+            # its mass flow, which the stream table reads.
+            self.Outlet.updatePhase(mass_flow=final_flow)
+
+        if self.refilled_mass > 0:
+            refill = SolidPhase(
+                powder.path_data, temp=powder.temp, temp_ref=powder.temp_ref,
+                pres=powder.pres, mass=self.refilled_mass,
+                mass_frac=powder.mass_frac.copy())
+            # SimulationExec takes an inlet without an upstream unit as a
+            # raw material; SolidPhase does not define the attribute.
+            refill.y_upstream = None
+            self._refill_powder = refill
