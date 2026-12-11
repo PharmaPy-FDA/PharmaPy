@@ -6,12 +6,30 @@ the screw speed is in [rev/s]. The feed factor depends on the powder mass
 in the hopper, which consolidates the powder entering the screw.
 """
 
-from typing import Union
+from typing import Optional, Sequence, Tuple, Union
 
 import numpy as np
+from scipy.integrate import solve_ivp
 
 from PharmaPy.CrystallizationKernels import STANDARD_GRAVITY
-from PharmaPy.Errors import PharmaPyValueError
+from PharmaPy.Errors import (PharmaPySpecificationError, PharmaPyTypeError,
+                             PharmaPyValueError)
+from PharmaPy.Phases import SolidPhase, classify_phases
+from PharmaPy.Results import DynamicResult
+from PharmaPy.Streams import SolidStream
+
+# Implicit method, so that a fast controller does not limit the step size;
+# it is the default method of PharmaPy's SciPy backend.
+SOLVER_METHOD = 'BDF'
+# [-], default relative tolerance of the feeder states. Design choice: the
+# states vary smoothly, so a tight tolerance costs few steps (about 200 for
+# a 1000 s discharge), and the solution stays within 2e-8 of the closed form
+# at a constant feed factor.
+SOLVER_RTOL = 1e-8
+# Default absolute tolerance of the hopper mass [kg] and of the integral
+# term [rev/s]. Design choice: far below the hopper masses and screw speeds
+# of a feeder, so that the relative tolerance governs.
+SOLVER_ATOL = 1e-10
 
 
 def _require_finite(name: str, value: float, lower: float = 0.0,
@@ -197,3 +215,426 @@ class FeedFactor:
         span = self.saturated - self.minimum  # [kg/rev]
 
         return self.saturated - span * np.exp(-self.decay * mass)
+
+
+class LossInWeightFeeder:
+    """Screw feeder that holds a mass-flow setpoint as its hopper empties.
+
+    The hopper powder is one solid phase of uniform composition. The screw
+    delivers ``feed_factor(W) * screw_speed``, and a proportional-integral
+    controller on the delivered mass flow sets the screw speed::
+
+        u = (Kp * F_set + I) / (1 + Kp * ff(W))
+        F = ff(W) * u
+        dW/dt = -F
+        dI/dt = Ki * (F_set - F)
+
+    with ``W`` the hopper mass [kg], ``I`` the integral term of the
+    controller [rev/s], ``u`` the screw speed [rev/s], ``F`` the delivered
+    mass flow [kg/s] and ``ff`` the feed factor [kg/rev]. The first line is
+    the solution of the control law ``u = Kp * (F_set - ff * u) + I``.
+
+    Assumptions: the controller sees the delivered mass flow without noise
+    or delay, the screw follows the commanded speed at once, the screw speed
+    is not limited, and the powder leaves with the composition, temperature
+    and size distribution of the charge.
+
+    Parameters
+    ----------
+    feed_factor : FeedFactor
+        Feed factor law of the powder in this feeder [kg/rev].
+    mass_flow_setpoint : float
+        Mass flow the controller tracks [kg/s], zero or positive. It can be
+        reassigned between solves.
+    proportional_gain : float
+        Controller gain ``Kp`` [rev/kg], zero or positive: screw speed
+        [rev/s] per unit of mass-flow error [kg/s].
+    integral_gain : float
+        Controller gain ``Ki`` [rev/(kg s)], positive.
+
+    Raises
+    ------
+    PharmaPyTypeError
+        If ``feed_factor`` is not a ``FeedFactor``.
+    PharmaPyValueError
+        If the setpoint or a gain is not finite or is out of range.
+
+    Notes
+    -----
+    At a constant feed factor the mass flow approaches the setpoint as a
+    first-order response with the time constant
+    ``(1 + Kp * ff) / (Ki * ff)`` [s], which follows from differentiating
+    ``F = ff * u`` at constant ``ff``. The hopper mass changes the feed
+    factor slowly compared with that time constant, so the screw speed
+    tracks ``F_set / ff(W)``.
+
+    The controller of the implementation behind Shahab et al. (2026,
+    Comput. Chem. Eng. 209:109593) is a discrete one sampled every second;
+    its proportional and integral gains are 180 rev/kg and 300 rev/(kg s)
+    in the units used here.
+    """
+
+    def __init__(self, feed_factor: FeedFactor, mass_flow_setpoint: float,
+                 proportional_gain: float, integral_gain: float) -> None:
+        """Store the feed factor law and the controller settings.
+
+        See the class docstring for the parameters and their units.
+        """
+        if not isinstance(feed_factor, FeedFactor):
+            raise PharmaPyTypeError(
+                "'feed_factor' must be a FeedFactor; got "
+                f'{type(feed_factor).__name__}.')
+
+        self.feed_factor = feed_factor
+        self.mass_flow_setpoint = mass_flow_setpoint  # [kg/s]
+        self.proportional_gain = _require_finite(
+            'proportional_gain', proportional_gain, strict=False)  # [rev/kg]
+        self.integral_gain = _require_finite(
+            'integral_gain', integral_gain)  # [rev/(kg s)]
+
+        self.integral_term = 0.0  # [rev/s], controller state
+        self.elapsed_time = 0.0  # [s]
+        self._Phases = None
+
+        self.nomenclature()
+
+    @property
+    def mass_flow_setpoint(self) -> float:
+        """Mass flow the controller tracks [kg/s]."""
+        return self._mass_flow_setpoint
+
+    @mass_flow_setpoint.setter
+    def mass_flow_setpoint(self, setpoint: float) -> None:
+        """Set the mass flow the controller tracks.
+
+        Parameters
+        ----------
+        setpoint : float
+            Mass flow [kg/s], zero or positive.
+
+        Raises
+        ------
+        PharmaPyValueError
+            If the setpoint is not finite or is negative.
+        """
+        self._mass_flow_setpoint = _require_finite(
+            'mass_flow_setpoint', setpoint, strict=False)  # [kg/s]
+
+    @property
+    def Phases(self) -> Optional[list]:
+        """Powder charge of the hopper, as a one-entry list, or None."""
+        return self._Phases
+
+    @Phases.setter
+    def Phases(self, phase: Union[SolidPhase, Sequence[SolidPhase]]) -> None:
+        """Charge the hopper with powder.
+
+        Parameters
+        ----------
+        phase : SolidPhase or sequence of one SolidPhase
+            Powder with its mass [kg], positive, mass fractions [-] and
+            temperature [K]. The feeder updates its mass as it discharges.
+
+        Raises
+        ------
+        PharmaPyTypeError
+            If ``phase`` is not one ``SolidPhase``. A ``SolidStream`` is
+            refused because its mass is a flow [kg/s].
+        PharmaPyValueError
+            If the powder mass is not finite and positive.
+        """
+        phases = list(phase) if isinstance(phase, (list, tuple)) else [phase]
+
+        is_charge = len(phases) == 1 and isinstance(
+            phases[0], SolidPhase) and not isinstance(phases[0], SolidStream)
+        if not is_charge:
+            received = ', '.join(type(item).__name__ for item in phases)
+            raise PharmaPyTypeError(
+                'LossInWeightFeeder.Phases takes one SolidPhase, the powder '
+                f'charged to the hopper; got {received or "an empty list"}.')
+
+        _require_finite('mass of the hopper charge', phases[0].mass)  # [kg]
+
+        self._Phases = phases
+        classify_phases(self)
+
+    def nomenclature(self) -> None:
+        """Declare the states and the quantities derived from them.
+
+        Notes
+        -----
+        Differential states are the hopper mass [kg] and the integral term
+        of the controller [rev/s]. The feed factor [kg/rev], the screw speed
+        [rev/s] and the delivered mass flow [kg/s] are functions of them.
+        """
+        self.states_di = {
+            'mass': {'type': 'diff', 'dim': 1, 'units': 'kg'},
+            'integral_term': {'type': 'diff', 'dim': 1, 'units': 'rev/s'}}
+        self.fstates_di = {
+            'feed_factor': {'type': 'alg', 'dim': 1, 'units': 'kg/rev'},
+            'screw_speed': {'type': 'alg', 'dim': 1, 'units': 'rev/s'},
+            'mass_flow': {'type': 'alg', 'dim': 1, 'units': 'kg/s'}}
+
+        self.name_states = list(self.states_di)
+        self.dim_states = [entry['dim'] for entry in self.states_di.values()]
+
+    def _delivery(self, mass: Union[float, np.ndarray],
+                  integral_term: Union[float, np.ndarray]
+                  ) -> Tuple[Union[float, np.ndarray], ...]:
+        """Evaluate the feed factor, screw speed and mass flow.
+
+        Parameters
+        ----------
+        mass : float or numpy.ndarray
+            Hopper mass [kg], any shape.
+        integral_term : float or numpy.ndarray
+            Integral term of the controller [rev/s], with the shape of
+            ``mass``.
+
+        Returns
+        -------
+        feed_factor : float or numpy.ndarray
+            Feed factor [kg/rev], with the shape of ``mass``.
+        screw_speed : float or numpy.ndarray
+            Screw speed [rev/s], with the shape of ``mass``.
+        mass_flow : float or numpy.ndarray
+            Delivered mass flow [kg/s], with the shape of ``mass``.
+        """
+        feed_factor = self.feed_factor(mass)  # [kg/rev]
+
+        # Solution of u = Kp * (F_set - ff * u) + I for the screw speed u.
+        screw_speed = (
+            self.proportional_gain * self.mass_flow_setpoint + integral_term
+            ) / (1.0 + self.proportional_gain * feed_factor)  # [rev/s]
+        mass_flow = feed_factor * screw_speed  # [kg/s]
+
+        return feed_factor, screw_speed, mass_flow
+
+    def unit_model(self, time: float, states: np.ndarray) -> np.ndarray:
+        """Evaluate the hopper mass balance and the controller integral.
+
+        Parameters
+        ----------
+        time : float
+            Time [s]. The model does not depend on it explicitly.
+        states : numpy.ndarray
+            Hopper mass [kg] and integral term [rev/s], shape (2,).
+
+        Returns
+        -------
+        numpy.ndarray
+            Rate of the hopper mass [kg/s] and of the integral term
+            [rev/s**2], shape (2,).
+        """
+        mass, integral_term = states  # [kg], [rev/s]
+        _, _, mass_flow = self._delivery(mass, integral_term)  # [kg/s]
+
+        integral_rate = self.integral_gain * (
+            self.mass_flow_setpoint - mass_flow)  # [rev/s**2]
+
+        return np.array([-mass_flow, integral_rate])
+
+    def _solve_times(self, runtime: Optional[float],
+                     time_grid: Optional[Sequence[float]]
+                     ) -> Tuple[Optional[np.ndarray], float]:
+        """Resolve the reporting times and the end time of a solve.
+
+        Parameters
+        ----------
+        runtime : float or None
+            Duration from the elapsed time [s], zero or positive.
+        time_grid : sequence of float or None
+            Reporting times on the unit's time axis [s], shape (num_times,).
+
+        Returns
+        -------
+        report_times : numpy.ndarray or None
+            ``time_grid`` as a float array [s], or None with ``runtime``.
+        final_time : float
+            End of the solve on the unit's time axis [s].
+
+        Raises
+        ------
+        PharmaPyValueError
+            If both or neither of the two are given, ``runtime`` is not
+            finite or is negative, or ``time_grid`` is not a one-dimensional
+            finite, strictly increasing sequence that starts at or after the
+            elapsed time.
+        """
+        if (runtime is None) == (time_grid is None):
+            raise PharmaPyValueError(
+                "Give exactly one of 'runtime' and 'time_grid'.")
+
+        if runtime is not None:
+            duration = _require_finite('runtime', runtime, strict=False)  # [s]
+            return None, self.elapsed_time + duration
+
+        try:
+            grid = np.asarray(time_grid, dtype=float)  # [s]
+        except (TypeError, ValueError):
+            grid = np.array(np.nan)
+
+        valid = (grid.ndim == 1 and grid.size > 0
+                 and bool(np.all(np.isfinite(grid)))
+                 and bool(np.all(np.diff(grid) > 0))
+                 and grid[0] >= self.elapsed_time)
+        if not valid:
+            raise PharmaPyValueError(
+                "'time_grid' must be a one-dimensional sequence of finite, "
+                'strictly increasing times [s] that starts at or after the '
+                f'elapsed time of the feeder ({self.elapsed_time:g} s).')
+
+        return grid, float(grid[-1])
+
+    def solve_unit(self, runtime: Optional[float] = None,
+                   time_grid: Optional[Sequence[float]] = None,
+                   rtol: float = SOLVER_RTOL, atol: float = SOLVER_ATOL
+                   ) -> Tuple[np.ndarray, np.ndarray]:
+        """Integrate the feeder from its current hopper mass.
+
+        Parameters
+        ----------
+        runtime : float, optional
+            Duration from the elapsed time [s], zero or positive. The
+            results are reported at the solver's own steps.
+        time_grid : sequence of float, optional
+            Reporting times on the unit's time axis [s], shape (num_times,),
+            strictly increasing and not before the elapsed time. The solve
+            ends at the last one. Give ``runtime`` or ``time_grid``.
+        rtol : float, optional
+            Relative tolerance of both states [-].
+        atol : float, optional
+            Absolute tolerance of the hopper mass [kg] and of the integral
+            term [rev/s].
+
+        Returns
+        -------
+        time : numpy.ndarray
+            Reported times [s], shape (num_times,).
+        states : numpy.ndarray
+            Hopper mass [kg] and integral term [rev/s], shape (num_times, 2).
+
+        Raises
+        ------
+        PharmaPySpecificationError
+            If no powder has been charged through ``Phases``.
+        PharmaPyValueError
+            If the time arguments or tolerances are invalid, or the hopper
+            runs empty before the end time.
+        RuntimeError
+            If the solver fails.
+
+        Notes
+        -----
+        The final hopper mass, integral term and time become the initial
+        conditions of the next call. Invalid arguments, an empty hopper and
+        a solver failure raise before anything is published, so the feeder
+        is left as it was. A zero duration reports the current state without
+        integrating.
+        """
+        if self._Phases is None:
+            raise PharmaPySpecificationError(
+                'LossInWeightFeeder has no powder: assign a SolidPhase to '
+                "'Phases' before solving.")
+
+        report_times, final_time = self._solve_times(runtime, time_grid)
+        rtol = _require_finite('rtol', rtol)  # [-]
+        atol = _require_finite('atol', atol)  # [kg] and [rev/s]
+
+        start_time = self.elapsed_time  # [s]
+        states_init = np.array(
+            [self.Solid_1.mass, self.integral_term])  # [kg], [rev/s]
+
+        if final_time == start_time:
+            time = np.array([start_time])  # [s]
+            states = states_init[np.newaxis, :]
+        else:
+            def hopper_mass(time: float, states: np.ndarray) -> float:
+                """Return the hopper mass [kg], which is zero when empty."""
+                return states[0]
+
+            hopper_mass.terminal = True
+            hopper_mass.direction = -1.0
+
+            solution = solve_ivp(
+                self.unit_model, (start_time, final_time), states_init,
+                method=SOLVER_METHOD, t_eval=report_times,
+                events=hopper_mass, rtol=rtol, atol=atol)
+
+            if solution.status == 1:
+                raise PharmaPyValueError(
+                    f'The hopper runs empty at {solution.t_events[0][0]:g} s,'
+                    f' before the end of the solve at {final_time:g} s. '
+                    'Charge more powder, lower the mass-flow setpoint or '
+                    'shorten the run.')
+            if not solution.success:
+                raise RuntimeError(
+                    'The feeder integration failed: ' + solution.message)
+
+            time = solution.t  # [s]
+            states = solution.y.T  # [kg], [rev/s]
+
+        self.retrieve_results(time, states)
+
+        return time, states
+
+    def retrieve_results(self, time: np.ndarray, states: np.ndarray) -> None:
+        """Publish a solved segment and commit its final state.
+
+        Parameters
+        ----------
+        time : numpy.ndarray
+            Reported times [s], shape (num_times,).
+        states : numpy.ndarray
+            Hopper mass [kg] and integral term [rev/s], shape (num_times, 2).
+
+        Notes
+        -----
+        ``result`` and ``outputs`` hold the profiles of this segment: the
+        two states, the feed factor [kg/rev], the screw speed [rev/s] and
+        the mass flow [kg/s]. The hopper powder takes the final mass, and
+        ``Outlet`` is a ``SolidStream`` with the final mass flow and the
+        composition, temperature and pressure of the charge. A size
+        distribution of the charge [#/um] is scaled to the mass left in the
+        hopper and carried to the outlet as a number rate [#/um/s] with the
+        same shape.
+        """
+        mass = states[:, 0]  # [kg]
+        integral_term = states[:, 1]  # [rev/s]
+        feed_factor, screw_speed, mass_flow = self._delivery(
+            mass, integral_term)  # [kg/rev], [rev/s], [kg/s]
+
+        profiles = {'time': time, 'mass': mass,
+                    'integral_term': integral_term,
+                    'feed_factor': feed_factor, 'screw_speed': screw_speed,
+                    'mass_flow': mass_flow}
+        self.result = DynamicResult(self.states_di, self.fstates_di,
+                                    **profiles)
+        self.outputs = profiles
+
+        powder = self.Solid_1
+        final_mass = float(mass[-1])  # [kg]
+        final_flow = float(mass_flow[-1])  # [kg/s]
+        size_distribution = {}
+        if hasattr(powder, 'distrib'):
+            # The number density [#/um] scales with the mass it describes:
+            # by the mass left in the hopper, and by the mass flow [kg/s]
+            # for the number rate [#/um/s] of the outlet, from which the
+            # stream derives its mass flow.
+            per_mass = powder.distrib / powder.mass  # [#/um/kg]
+            powder.updatePhase(distrib=per_mass * final_mass,
+                               mass=final_mass)
+            size_distribution = {'distrib': per_mass * final_flow,
+                                 'x_distrib': powder.x_distrib,
+                                 'kv': powder.kv}
+            final_flow = 0.0  # [kg/s], derived from the number rate
+        else:
+            powder.updatePhase(mass=final_mass)
+
+        self.integral_term = float(integral_term[-1])  # [rev/s]
+        self.elapsed_time = float(time[-1])  # [s]
+
+        self.Outlet = SolidStream(
+            powder.path_data, temp=powder.temp, pres=powder.pres,
+            mass_flow=final_flow, mass_frac=powder.mass_frac.copy(),
+            temp_ref=powder.temp_ref, **size_distribution)
