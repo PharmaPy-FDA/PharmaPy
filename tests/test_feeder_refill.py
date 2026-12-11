@@ -5,9 +5,11 @@ mass, so the whole cycle is solved by hand in ``_hand_cycle``: the
 delivered mass in closed form and the times at which the refill switches
 by root finding on it. The excipient feeder of Shahab et al. (2026), which
 refills at 2.5 kg, checks the varying feed factor against that paper's
-Fig. 4 and against its instant refill. The powder is the two-species
-charge of ``test_feeder_unit.py``. Runs on SciPy, without Assimulo, in
-well under a second per test.
+Fig. 4 and against its instant refill. Holding the screw speed during a
+refill is solved by hand at a constant feed factor too, where it pauses
+the start-up of the flow. The powder is the two-species charge of
+``test_feeder_unit.py``. Runs on SciPy, without Assimulo, in well under a
+second per test.
 """
 
 import numpy as np
@@ -15,7 +17,7 @@ import pytest
 from scipy.integrate import trapezoid
 from scipy.optimize import brentq
 
-from PharmaPy.Errors import PharmaPyValueError
+from PharmaPy.Errors import PharmaPyTypeError, PharmaPyValueError
 from PharmaPy.Feeders import FeedFactor, LossInWeightFeeder
 from PharmaPy.Phases import SolidPhase
 
@@ -27,6 +29,8 @@ SECONDS_PER_HOUR = 3600.0  # [s/h], exact
 # The solver runs at a relative tolerance of 1e-8 per step; against the
 # hand solution its error over these cycles stays two orders below this.
 SOLVER_RTOL = 1e-6  # [-]
+# A few double roundings in products and sums.
+ALGEBRAIC_RTOL = 1e-12  # [-]
 
 CHARGE_FRACTIONS = [0.1, 0.9, 0.0, 0.0, 0.0]  # [-], mass fractions
 
@@ -41,6 +45,9 @@ START_MASS = 0.10  # [kg]
 STOP_MASS = 0.25  # [kg]
 REFILL_FLOW = 0.02  # [kg/s]
 END_TIME = 260.0  # [s]
+# A charge just above the start mass, so that the refill starts during the
+# start-up of the flow, where holding the screw speed shows.
+EARLY_REFILL_CHARGE = 0.105  # [kg]
 
 # Excipient feeder of Shahab et al. (2026): Table A.5 in SI with the
 # densities in the order of the authors' implementation, that
@@ -80,7 +87,8 @@ def path(data_path):
     return str(data_path['flowsheet'] / 'compound_database.json')
 
 
-def _constant_feeder(path, mass=CHARGE_MASS, refill_flow=REFILL_FLOW):
+def _constant_feeder(path, mass=CHARGE_MASS, refill_flow=REFILL_FLOW,
+                     hold=False):
     """Build a charged, refilled feeder whose feed factor does not vary.
 
     Parameters
@@ -91,6 +99,8 @@ def _constant_feeder(path, mass=CHARGE_MASS, refill_flow=REFILL_FLOW):
         Powder mass charged to the hopper [kg].
     refill_flow : float, optional
         Mass flow of the refill [kg/s].
+    hold : bool, optional
+        Whether the screw speed is held during a refill.
 
     Returns
     -------
@@ -102,19 +112,22 @@ def _constant_feeder(path, mass=CHARGE_MASS, refill_flow=REFILL_FLOW):
     feeder = LossInWeightFeeder(
         law, SETPOINT, PROPORTIONAL_GAIN, INTEGRAL_GAIN,
         refill_start_mass=START_MASS, refill_stop_mass=STOP_MASS,
-        refill_mass_flow=refill_flow)
+        refill_mass_flow=refill_flow, hold_screw_speed_during_refill=hold)
     feeder.Phases = SolidPhase(path, mass=mass, mass_frac=CHARGE_FRACTIONS)
 
     return feeder
 
 
-def _delivered(time):
+def _delivered(time, flow_start=None):
     """Return the mass the constant-feed-factor feeder has delivered.
 
     Parameters
     ----------
     time : float or numpy.ndarray
         Time since the start [s].
+    flow_start : float, optional
+        Mass flow at the start [kg/s]. Default: the flow of a feeder that
+        starts with a zero integral term.
 
     Returns
     -------
@@ -132,8 +145,9 @@ def _delivered(time):
     """
     loop = 1.0 + PROPORTIONAL_GAIN * CONSTANT_FEED_FACTOR  # [-]
     time_constant = loop / (INTEGRAL_GAIN * CONSTANT_FEED_FACTOR)  # [s]
-    flow_start = (CONSTANT_FEED_FACTOR * PROPORTIONAL_GAIN * SETPOINT
-                  / loop)  # [kg/s]
+    if flow_start is None:
+        flow_start = (CONSTANT_FEED_FACTOR * PROPORTIONAL_GAIN * SETPOINT
+                      / loop)  # [kg/s]
 
     decay = np.exp(-np.asarray(time) / time_constant)  # [-]
     mass_flow = SETPOINT - (SETPOINT - flow_start) * decay  # [kg/s]
@@ -205,7 +219,7 @@ def _hand_cycle(time):
     return mass, refilled, switches
 
 
-def _paper_feeder(path, refill_flow=PAPER_REFILL_FLOW):
+def _paper_feeder(path, refill_flow=PAPER_REFILL_FLOW, hold=False):
     """Build the charged excipient feeder of Shahab et al. (2026).
 
     Parameters
@@ -214,6 +228,8 @@ def _paper_feeder(path, refill_flow=PAPER_REFILL_FLOW):
         Property database.
     refill_flow : float, optional
         Mass flow of the refill [kg/s].
+    hold : bool, optional
+        Whether the screw speed is held during a refill.
 
     Returns
     -------
@@ -229,7 +245,7 @@ def _paper_feeder(path, refill_flow=PAPER_REFILL_FLOW):
     feeder = LossInWeightFeeder(
         law, PAPER_SETPOINT, PAPER_PROPORTIONAL_GAIN, PAPER_INTEGRAL_GAIN,
         refill_start_mass=PAPER_START_MASS, refill_stop_mass=PAPER_STOP_MASS,
-        refill_mass_flow=refill_flow)
+        refill_mass_flow=refill_flow, hold_screw_speed_during_refill=hold)
     feeder.Phases = SolidPhase(path, mass=PAPER_CHARGE_MASS,
                                mass_frac=CHARGE_FRACTIONS)
 
@@ -273,6 +289,69 @@ def _refill_start(result):
         Last reported time before the refilled mass rises [s].
     """
     return result.time[np.argmax(result.refilled_mass > 0) - 1]
+
+
+def _refill_rows(result):
+    """Return the rows at which the only refill of a result runs.
+
+    Parameters
+    ----------
+    result : DynamicResult
+        Feeder result with one completed refill, solved with ``runtime``.
+
+    Returns
+    -------
+    slice
+        Rows from the one at which the refill starts to the one at which
+        it stops, both included.
+    """
+    start = np.argmax(result.refilled_mass > 0) - 1
+    stop = np.argmax(result.refilled_mass == result.refilled_mass[-1])
+
+    return slice(start, stop + 1)
+
+
+def _held_start_up():
+    """Solve by hand a refill that holds the screw during the start-up.
+
+    Returns
+    -------
+    dict
+        Times at which the refill starts and stops, ``start`` and ``stop``
+        [s], the flow held between them, ``flow`` [kg/s], and
+        ``profiles``, a function of the times [s] that returns the mass
+        flow [kg/s], the hopper mass [kg] and the refilled mass [kg].
+
+    Notes
+    -----
+    The ``EARLY_REFILL_CHARGE`` falls to ``START_MASS`` once the screw has
+    delivered their difference, during the first-order start-up. The held
+    screw then delivers the flow of that instant, so the hopper fills at
+    the refill flow less that flow until ``STOP_MASS``. Control resumes
+    with a continuous screw speed, so the flow takes up its first-order
+    approach to the setpoint from the held value.
+    """
+    start = brentq(
+        lambda instant: _delivered(instant)[1]
+        - (EARLY_REFILL_CHARGE - START_MASS), 0.0, 60.0, xtol=1e-12)  # [s]
+    flow = float(_delivered(start)[0])  # [kg/s]
+    stop = start + (STOP_MASS - START_MASS) / (REFILL_FLOW - flow)  # [s]
+
+    def profiles(time):
+        """Return the mass flow [kg/s] and the two masses [kg] at times."""
+        time = np.asarray(time, dtype=float)
+        before = np.minimum(time, start)  # [s]
+        during = np.clip(time - start, 0.0, stop - start)  # [s]
+        after = np.maximum(time - stop, 0.0)  # [s]
+        resumed_flow, resumed = _delivered(after, flow_start=flow)
+        mass_flow = np.where(time <= start, _delivered(before)[0],
+                             np.where(time <= stop, flow, resumed_flow))
+        refilled = REFILL_FLOW * during  # [kg]
+        mass = (EARLY_REFILL_CHARGE - _delivered(before)[1] + refilled
+                - flow * during - resumed)  # [kg]
+        return mass_flow, mass, refilled
+
+    return {'start': start, 'stop': stop, 'flow': flow, 'profiles': profiles}
 
 
 def test_refill_cycle_matches_hand_solution(path):
@@ -518,3 +597,156 @@ def test_invalid_refill_settings_are_rejected(settings, message):
     with pytest.raises(PharmaPyValueError, match=message):
         LossInWeightFeeder(law, SETPOINT, PROPORTIONAL_GAIN, INTEGRAL_GAIN,
                            **settings)
+
+
+def test_held_screw_pauses_the_start_up_of_the_flow(path):
+    feeder = _constant_feeder(path, mass=EARLY_REFILL_CHARGE, hold=True)
+    hand = _held_start_up()
+    # The refill starts within the start-up and lasts about 8 s.
+    assert 2.0 < hand['start'] < 10.0
+    assert 0.3 * SETPOINT < hand['flow'] < 0.7 * SETPOINT
+    time_grid = np.array([
+        0.0, 0.5 * hand['start'], hand['start'] + 2.0, hand['start'] + 5.0,
+        hand['stop'] + 3.0, hand['stop'] + 20.0])  # [s]
+
+    feeder.solve_unit(time_grid=time_grid)
+
+    mass_flow, mass, refilled = hand['profiles'](time_grid)
+    result = feeder.result
+    np.testing.assert_allclose(result.mass_flow, mass_flow, rtol=SOLVER_RTOL)
+    np.testing.assert_allclose(result.mass, mass, rtol=SOLVER_RTOL)
+    np.testing.assert_allclose(result.refilled_mass, refilled,
+                               rtol=SOLVER_RTOL, atol=1e-12)
+    np.testing.assert_allclose(result.screw_speed,
+                               mass_flow / CONSTANT_FEED_FACTOR,
+                               rtol=SOLVER_RTOL)
+    # The two samples in the refill have the held flow.
+    assert result.mass_flow[2] == result.mass_flow[3]
+    assert feeder.held_screw_speed is None
+
+
+def test_held_screw_overfeeds_as_the_hopper_fills(path):
+    """With the screw speed held, the flow rises with the feed factor.
+
+    The feed factor of the paper's excipient is 2.4 % larger at 4.5 kg
+    than at 2.5 kg, so a held screw delivers that much more at the end of
+    the refill, whereas the controller keeps a 10 s refill within 1 %.
+    """
+    feeder = _paper_feeder(path, hold=True)
+    controlled = _paper_feeder(path)
+
+    feeder.solve_unit(runtime=1100.0)
+    controlled.solve_unit(runtime=1100.0)
+
+    result = feeder.result
+    refill = _refill_rows(result)
+    held_speed = result.screw_speed[refill.start]  # [rev/s]
+    np.testing.assert_allclose(result.screw_speed[refill], held_speed,
+                               rtol=ALGEBRAIC_RTOL)
+    assert refill.stop - refill.start > 5
+    rise = (_paper_feed_factor(PAPER_STOP_MASS)
+            / _paper_feed_factor(PAPER_START_MASS))  # [-]
+    assert rise == pytest.approx(1.024, abs=1e-3)
+    assert result.mass_flow[refill.stop - 1] == pytest.approx(
+        rise * result.mass_flow[refill.start], rel=SOLVER_RTOL)
+    assert result.mass_flow.max() == result.mass_flow[refill.stop - 1]
+    excursion = result.mass_flow.max() / PAPER_SETPOINT - 1  # [-]
+    controlled_excursion = (controlled.result.mass_flow.max()
+                            / PAPER_SETPOINT - 1)  # [-]
+    assert excursion > 2 * controlled_excursion > 0
+    # Control brings the flow back to the setpoint after the refill.
+    assert result.mass_flow[-1] == pytest.approx(PAPER_SETPOINT, rel=1e-3)
+    assert feeder.held_screw_speed is None
+
+    # Control resumes from the held speed: 1 ms later the screw has moved
+    # by 4e-6 of it, where a controller resuming from the integral term of
+    # before the refill would step by 2e-3.
+    refill_stop = result.time[refill.stop - 1]  # [s]
+    resumed = _paper_feeder(path, hold=True)
+    resumed.solve_unit(time_grid=[0.0, refill_stop + 1e-3])
+    assert resumed.result.screw_speed[-1] == pytest.approx(held_speed,
+                                                           rel=1e-4)
+    assert resumed.result.screw_speed[-1] < held_speed
+
+
+def test_mass_balance_holds_with_a_held_screw(path):
+    feeder = _paper_feeder(path, hold=True)
+    runtime = 1100.0  # [s], through the first refill
+    step = 0.05  # [s]
+    time_grid = np.linspace(0.0, runtime, round(runtime / step) + 1)
+
+    feeder.solve_unit(time_grid=time_grid)
+
+    result = feeder.result
+    delivered = (PAPER_CHARGE_MASS + result.refilled_mass[-1]
+                 - result.mass[-1])  # [kg]
+    # Trapezoid error as in test_balances_hold_through_a_refill.
+    assert trapezoid(result.mass_flow, time_grid) == pytest.approx(
+        delivered, rel=1e-6)
+
+
+def test_held_speed_outlasts_a_split_solve_and_a_setpoint_change(path):
+    feeder = _constant_feeder(path, mass=EARLY_REFILL_CHARGE, hold=True)
+    hand = _held_start_up()
+    held_speed = hand['flow'] / CONSTANT_FEED_FACTOR  # [rev/s]
+    split = hand['start'] + 2.0  # [s], in the refill
+    time_grid = split + np.array([0.0, 1.0, 3.0])  # [s], still in it
+
+    feeder.solve_unit(runtime=split)
+    assert feeder.refilling is True
+    assert feeder.held_screw_speed == pytest.approx(held_speed,
+                                                    rel=SOLVER_RTOL)
+    feeder.mass_flow_setpoint = 0.5 * SETPOINT
+    # Reporting the current state already shows the held speed.
+    feeder.solve_unit(runtime=0.0)
+    assert feeder.result.screw_speed[0] == pytest.approx(held_speed,
+                                                         rel=SOLVER_RTOL)
+    feeder.solve_unit(time_grid=time_grid)
+
+    assert time_grid[-1] < hand['stop']
+    np.testing.assert_allclose(feeder.result.screw_speed, held_speed,
+                               rtol=SOLVER_RTOL)
+    # The hopper fills as if the setpoint had not changed.
+    np.testing.assert_allclose(feeder.result.mass,
+                               hand['profiles'](time_grid)[1],
+                               rtol=SOLVER_RTOL)
+    assert feeder.held_screw_speed == pytest.approx(held_speed,
+                                                    rel=SOLVER_RTOL)
+
+
+def test_recharged_hopper_releases_the_held_screw(path):
+    feeder = _constant_feeder(path, mass=EARLY_REFILL_CHARGE, hold=True)
+    feeder.solve_unit(runtime=_held_start_up()['start'] + 2.0)
+    assert feeder.held_screw_speed is not None
+
+    feeder.Phases = SolidPhase(path, mass=CHARGE_MASS,
+                               mass_frac=CHARGE_FRACTIONS)
+    feeder.solve_unit(runtime=60.0)
+
+    assert feeder.held_screw_speed is None
+    # Six time constants later the controller has reached the setpoint.
+    assert feeder.result.mass_flow[-1] == pytest.approx(SETPOINT, rel=1e-2)
+
+
+def test_hold_needs_the_refill_settings():
+    law = FeedFactor(saturated=6.0e-4, minimum=4.4e-4, decay=0.8)
+
+    with pytest.raises(PharmaPyValueError,
+                       match="'hold_screw_speed_during_refill' needs the "
+                             'three refill settings'):
+        LossInWeightFeeder(law, SETPOINT, PROPORTIONAL_GAIN, INTEGRAL_GAIN,
+                           hold_screw_speed_during_refill=True)
+
+
+@pytest.mark.parametrize('hold', ['yes', 1, None])
+def test_hold_must_be_a_bool(hold):
+    law = FeedFactor(saturated=6.0e-4, minimum=4.4e-4, decay=0.8)
+
+    with pytest.raises(PharmaPyTypeError,
+                       match="'hold_screw_speed_during_refill' must be True "
+                             'or False'):
+        LossInWeightFeeder(
+            law, SETPOINT, PROPORTIONAL_GAIN, INTEGRAL_GAIN,
+            refill_start_mass=START_MASS, refill_stop_mass=STOP_MASS,
+            refill_mass_flow=REFILL_FLOW,
+            hold_screw_speed_during_refill=hold)
