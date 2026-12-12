@@ -75,6 +75,63 @@ def _require_finite(name: str, value: float, lower: float = 0.0,
     return number
 
 
+def _resolve_solve_times(elapsed_time: float, runtime: Optional[float],
+                         time_grid: Optional[Sequence[float]], unit: str
+                         ) -> Tuple[Optional[np.ndarray], float]:
+    """Resolve the reporting times and the end time of a solve.
+
+    Parameters
+    ----------
+    elapsed_time : float
+        Time the unit has already been solved for [s].
+    runtime : float or None
+        Duration from the elapsed time [s], zero or positive.
+    time_grid : sequence of float or None
+        Reporting times on the unit's time axis [s], shape (num_times,).
+    unit : str
+        Name of the unit used in the error message, such as ``'feeder'``.
+
+    Returns
+    -------
+    report_times : numpy.ndarray or None
+        ``time_grid`` as a float array [s], or None with ``runtime``.
+    final_time : float
+        End of the solve on the unit's time axis [s].
+
+    Raises
+    ------
+    PharmaPyValueError
+        If both or neither of the two are given, ``runtime`` is not finite
+        or is negative, or ``time_grid`` is not a one-dimensional finite,
+        strictly increasing sequence that starts at or after the elapsed
+        time.
+    """
+    if (runtime is None) == (time_grid is None):
+        raise PharmaPyValueError(
+            "Give exactly one of 'runtime' and 'time_grid'.")
+
+    if runtime is not None:
+        duration = _require_finite('runtime', runtime, strict=False)  # [s]
+        return None, elapsed_time + duration
+
+    try:
+        grid = np.asarray(time_grid, dtype=float)  # [s]
+    except (TypeError, ValueError):
+        grid = np.array(np.nan)
+
+    valid = (grid.ndim == 1 and grid.size > 0
+             and bool(np.all(np.isfinite(grid)))
+             and bool(np.all(np.diff(grid) > 0))
+             and grid[0] >= elapsed_time)
+    if not valid:
+        raise PharmaPyValueError(
+            "'time_grid' must be a one-dimensional sequence of finite, "
+            'strictly increasing times [s] that starts at or after the '
+            f'elapsed time of the {unit} ({elapsed_time:g} s).')
+
+    return grid, float(grid[-1])
+
+
 class FeedFactor:
     """Powder mass per screw revolution as a function of hopper mass.
 
@@ -732,35 +789,10 @@ class LossInWeightFeeder:
         Raises
         ------
         PharmaPyValueError
-            If both or neither of the two are given, ``runtime`` is not
-            finite or is negative, or ``time_grid`` is not a one-dimensional
-            finite, strictly increasing sequence that starts at or after the
-            elapsed time.
+            See ``_resolve_solve_times``.
         """
-        if (runtime is None) == (time_grid is None):
-            raise PharmaPyValueError(
-                "Give exactly one of 'runtime' and 'time_grid'.")
-
-        if runtime is not None:
-            duration = _require_finite('runtime', runtime, strict=False)  # [s]
-            return None, self.elapsed_time + duration
-
-        try:
-            grid = np.asarray(time_grid, dtype=float)  # [s]
-        except (TypeError, ValueError):
-            grid = np.array(np.nan)
-
-        valid = (grid.ndim == 1 and grid.size > 0
-                 and bool(np.all(np.isfinite(grid)))
-                 and bool(np.all(np.diff(grid) > 0))
-                 and grid[0] >= self.elapsed_time)
-        if not valid:
-            raise PharmaPyValueError(
-                "'time_grid' must be a one-dimensional sequence of finite, "
-                'strictly increasing times [s] that starts at or after the '
-                f'elapsed time of the feeder ({self.elapsed_time:g} s).')
-
-        return grid, float(grid[-1])
+        return _resolve_solve_times(self.elapsed_time, runtime, time_grid,
+                                    'feeder')
 
     def solve_unit(self, runtime: Optional[float] = None,
                    time_grid: Optional[Sequence[float]] = None,
