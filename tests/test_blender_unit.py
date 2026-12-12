@@ -672,6 +672,35 @@ def test_result_reports_species_on_the_last_axis(path):
     assert 'compartment_mass' in repr(result)
 
 
+def test_outlet_carries_the_profiles_of_the_solve(path):
+    blender = _blender(path)
+    times = np.array([0.0, 2.0, 5.0, 40.0])  # [s]
+
+    blender.solve_unit(time_grid=times)
+
+    outlet = blender.Outlet
+    result = blender.result
+    np.testing.assert_array_equal(outlet.time_upstream, times)
+    mass_flow = outlet.y_inlet['mass_flow']  # [kg/s]
+    mass_frac = outlet.y_inlet['mass_frac']  # [-]
+    np.testing.assert_array_equal(mass_flow, result.mass_flow)
+    np.testing.assert_array_equal(mass_frac, result.mass_frac)
+    assert mass_flow.shape == (4,)
+    assert mass_frac.shape == (4, 5)
+    # The flow rises and the API fraction falls during start-up, so the
+    # rows cannot be mixed up.
+    assert np.all(np.diff(mass_flow) > 0)
+    assert mass_frac[1, 0] > 0.9 > mass_frac[2, 0] > 0.5 > mass_frac[3, 0]
+    assert outlet.y_upstream is outlet.y_inlet
+    # The profiles are copies: the result cannot be changed through them.
+    mass_flow[:] = -1.0
+    mass_frac[:] = -1.0
+    outlet.time_upstream[:] = -1.0
+    assert np.all(result.mass_flow >= 0)
+    assert np.all(result.mass_frac >= 0)
+    assert result.time[-1] == 40.0
+
+
 def test_zero_runtime_reports_the_current_state(path):
     blender = _blender(path)
     blender.solve_unit(runtime=12.0)

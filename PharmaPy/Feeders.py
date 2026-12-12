@@ -132,6 +132,38 @@ def _resolve_solve_times(elapsed_time: float, runtime: Optional[float],
     return grid, float(grid[-1])
 
 
+def _attach_outlet_profile(stream: SolidStream, time: np.ndarray,
+                           mass_flow: np.ndarray, mass_frac: np.ndarray
+                           ) -> None:
+    """Attach the profiles of a solve to the outlet stream of a unit.
+
+    Parameters
+    ----------
+    stream : SolidStream
+        Outlet stream, which holds the final mass flow and composition.
+    time : numpy.ndarray
+        Reported times [s], shape (num_times,).
+    mass_flow : numpy.ndarray
+        Mass flow at those times [kg/s], shape (num_times,).
+    mass_frac : numpy.ndarray
+        Mass fractions at those times [-], shape (num_times, num_species).
+
+    Notes
+    -----
+    The stream gains ``time_upstream`` [s] and, as both ``y_upstream`` and
+    ``y_inlet``, a mapping of ``'mass_flow'`` [kg/s] and ``'mass_frac'``
+    [-] to copies of the profiles. These are the attributes that a
+    flowsheet connection sets on the stream it transfers, so a unit that
+    is given the stream directly finds the profiles where a connected
+    unit does.
+    """
+    profiles = {'mass_flow': np.array(mass_flow, dtype=float),
+                'mass_frac': np.array(mass_frac, dtype=float)}
+    stream.time_upstream = np.array(time, dtype=float)  # [s]
+    stream.y_upstream = profiles  # [kg/s], [-]
+    stream.y_inlet = profiles  # [kg/s], [-]
+
+
 class FeedFactor:
     """Powder mass per screw revolution as a function of hopper mass.
 
@@ -951,7 +983,9 @@ class LossInWeightFeeder:
         flow [m**3/s] is the mass flow over the solid density. A size
         distribution of the charge [#/um] is scaled to the mass left in the
         hopper and carried to the outlet as a number rate [#/um/s] with the
-        same shape. ``Inlet`` becomes the powder that refills have added.
+        same shape. ``Outlet`` also carries the mass-flow and composition
+        profiles of this solve, see ``_attach_outlet_profile``. ``Inlet``
+        becomes the powder that refills have added.
         """
         mass = states[:, 0]  # [kg]
         integral_term = states[:, 1]  # [rev/s]
@@ -999,6 +1033,9 @@ class LossInWeightFeeder:
             # A stream built from its composition gains a volume flow with
             # its mass flow, which the stream table reads.
             self.Outlet.updatePhase(mass_flow=final_flow)
+        _attach_outlet_profile(
+            self.Outlet, time, mass_flow,
+            np.tile(self.Outlet.mass_frac, (time.size, 1)))
 
         if self.refilled_mass > 0:
             refill = SolidPhase(

@@ -14,7 +14,8 @@ from scipy.integrate import solve_ivp
 from PharmaPy.Errors import (PharmaPyNonImplementedError,
                              PharmaPySpecificationError, PharmaPyTypeError,
                              PharmaPyValueError)
-from PharmaPy.Feeders import (SOLVER_METHOD, SOLVER_RTOL, _require_finite,
+from PharmaPy.Feeders import (SOLVER_METHOD, SOLVER_RTOL,
+                              _attach_outlet_profile, _require_finite,
                               _resolve_solve_times)
 from PharmaPy.Results import DynamicResult
 from PharmaPy.Streams import SolidStream
@@ -582,7 +583,9 @@ class ContinuousBlender:
         the outlet ``mass_frac`` [-], the last three with time on the first
         axis and species on the last. ``Outlet`` is a ``SolidStream`` with
         the final mass flow and mass fractions and the temperature and
-        pressure of the inlets.
+        pressure of the inlets. It also carries the mass-flow and
+        composition profiles of this solve, see
+        ``PharmaPy.Feeders._attach_outlet_profile``.
 
         A stream without flow has no composition. Where the outlet flow is
         zero, as at the start of an empty blender, ``mass_frac`` is the
@@ -621,3 +624,4 @@ class ContinuousBlender:
             # A stream built from its composition gains a volume flow with
             # its mass flow.
             self.Outlet.updatePhase(mass_flow=final_flow)
+        _attach_outlet_profile(self.Outlet, time, mass_flow, mass_frac)
