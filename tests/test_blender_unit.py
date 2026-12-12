@@ -518,7 +518,7 @@ def test_outlet_stream_carries_the_final_flow_and_composition(path):
 def test_jacobian_is_the_derivative_of_the_balances(path):
     blender = _blender(path, num_compartments=3)
     forward, backward = blender._rates()  # [1/s]
-    feed = blender._feed()  # [kg/s]
+    feed = blender._feeds()[0]  # [kg/s]
     size = 3 * feed.size  # [-], number of states
 
     jacobian = blender._jacobian(forward, backward)  # [1/s]
