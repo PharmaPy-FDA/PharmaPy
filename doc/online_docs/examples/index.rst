@@ -12,5 +12,6 @@ Examples
    calibration_validation
    qmom_crystallization
    loss_in_weight_feeder
+   continuous_blender
    PFR_Batch_solved
    PharmaPy_guide
