@@ -26,6 +26,9 @@ from PharmaPy.Streams import SolidStream
 # tolerance governs.
 SOLVER_ATOL = 1e-12
 
+# Holdups that a blender can start its first solve with.
+INITIAL_HOLDUPS = ('empty', 'steady_state')
+
 
 def _rate_values(name: str, values: Union[float, Sequence[float]]
                  ) -> np.ndarray:
@@ -238,14 +241,20 @@ class ContinuousBlender:
     blender_speed : float
         Blender speed [rev/s], zero or positive. It can be reassigned
         between solves.
+    initial_holdup : str, optional
+        Holdup at the start of the first solve: ``'empty'``, as in Shahab
+        et al. (2026), or ``'steady_state'``, the holdup that the feed and
+        the blender speed at the start of that solve would keep unchanged.
+        A feed that changes afterwards, such as the start-up of a feeder,
+        still passes through the blender.
 
     Attributes
     ----------
     compartment_mass : numpy.ndarray or None
         Mass of each species in each compartment [kg], shape
         (num_compartments, num_species), from the inlet end to the outlet
-        end. None until ``Inlets`` is assigned, which starts the blender
-        empty.
+        end. None until ``Inlets`` is assigned, then zero until the first
+        solve, which replaces it.
     elapsed_time : float
         Time the blender has been solved for [s].
 
@@ -254,12 +263,14 @@ class ContinuousBlender:
     PharmaPyTypeError
         If a rate is not an ``AxialRate``.
     PharmaPyValueError
-        If ``num_compartments`` is not a positive integer or
-        ``blender_speed`` is not finite or is negative.
+        If ``num_compartments`` is not a positive integer,
+        ``blender_speed`` is not finite or is negative, or
+        ``initial_holdup`` is not one of the two choices.
     """
 
     def __init__(self, num_compartments: int, forward_rate: AxialRate,
-                 backward_rate: AxialRate, blender_speed: float) -> None:
+                 backward_rate: AxialRate, blender_speed: float,
+                 initial_holdup: str = 'empty') -> None:
         is_count = isinstance(num_compartments, (int, np.integer)) \
             and not isinstance(num_compartments, bool)
         if not is_count or num_compartments < 1:
@@ -273,14 +284,21 @@ class ContinuousBlender:
                     f"'{name}' must be an AxialRate; got "
                     f'{type(rate).__name__}.')
 
+        if initial_holdup not in INITIAL_HOLDUPS:
+            raise PharmaPyValueError(
+                f"'initial_holdup' must be one of {INITIAL_HOLDUPS}; got "
+                f'{initial_holdup!r}.')
+
         self.num_compartments = int(num_compartments)  # [-]
         self.forward_rate = forward_rate
         self.backward_rate = backward_rate
         self.blender_speed = blender_speed
+        self.initial_holdup = initial_holdup
 
         self.compartment_mass = None  # [kg]
         self.elapsed_time = 0.0  # [s]
         self._Inlets = None
+        self._solved = False
 
     @property
     def blender_speed(self) -> float:
@@ -598,6 +616,34 @@ class ContinuousBlender:
 
         return jacobian
 
+    def _steady_holdup(self, forward: np.ndarray, backward: np.ndarray,
+                       feed: np.ndarray) -> np.ndarray:
+        """Find the holdup that a constant feed keeps unchanged.
+
+        Parameters
+        ----------
+        forward : numpy.ndarray
+            Rate towards the outlet [1/s], shape (num_species,).
+        backward : numpy.ndarray
+            Rate towards the inlet [1/s], shape (num_species,).
+        feed : numpy.ndarray
+            Feed of each species [kg/s], shape (num_species,).
+
+        Returns
+        -------
+        numpy.ndarray
+            Masses [kg] at which ``unit_model`` is zero, in the order of
+            its states. The balances are linear, ``J m + f = 0`` with
+            ``J`` their Jacobian and ``f`` the feed of the first
+            compartment, and ``J`` is not singular because the forward
+            rates are positive.
+        """
+        jacobian = self._jacobian(forward, backward)  # [1/s]
+        source = np.zeros(jacobian.shape[0])  # [kg/s]
+        source[:feed.size] = feed
+
+        return np.linalg.solve(jacobian, -source)
+
     def solve_unit(self, runtime: Optional[float] = None,
                    time_grid: Optional[Sequence[float]] = None,
                    rtol: float = SOLVER_RTOL, atol: float = SOLVER_ATOL
@@ -646,7 +692,9 @@ class ContinuousBlender:
         The final holdup and time become the initial conditions of the next
         call. Invalid arguments and a solver failure raise before anything
         is published, so the blender is left as it was. A zero duration
-        reports the current state without integrating.
+        reports the current state without integrating. With
+        ``initial_holdup='steady_state'`` the first solve starts from the
+        steady holdup of the feed at its start.
 
         The blender and the units that feed it share one time axis: an
         inlet with profiles is read at the times of the blender, and after
@@ -684,6 +732,8 @@ class ContinuousBlender:
             [[start_time, final_time]] + inside))  # [s]
         feeds = self._feed_at(breaks, constant, sampled)  # [kg/s]
         initial = self.compartment_mass.ravel()  # [kg]
+        if self.initial_holdup == 'steady_state' and not self._solved:
+            initial = self._steady_holdup(forward, backward, feeds[0])
         if not np.any(feeds) and not np.any(initial):
             raise PharmaPySpecificationError(
                 'ContinuousBlender is empty and its inlets carry no flow: '
@@ -844,6 +894,7 @@ class ContinuousBlender:
 
         self.compartment_mass = states[-1].copy()  # [kg]
         self.elapsed_time = float(time[-1])  # [s]
+        self._solved = True
 
         first = self._Inlets[0]
         final_flow = float(mass_flow[-1])  # [kg/s]

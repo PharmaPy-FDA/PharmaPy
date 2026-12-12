@@ -139,7 +139,8 @@ def _streams(path, api_flow=API_FLOW, excipient_flow=EXCIPIENT_FLOW):
                         mass_frac=[0.0, 1.0, 0.0, 0.0, 0.0])]
 
 
-def _blender(path, num_compartments=NUM_COMPARTMENTS, speed_rpm=SPEED_RPM):
+def _blender(path, num_compartments=NUM_COMPARTMENTS, speed_rpm=SPEED_RPM,
+             **options):
     """Build the blender of the papers with its two feeds.
 
     Parameters
@@ -150,14 +151,17 @@ def _blender(path, num_compartments=NUM_COMPARTMENTS, speed_rpm=SPEED_RPM):
         Number of axial compartments [-].
     speed_rpm : float, optional
         Blender speed [rpm].
+    **options
+        Other arguments of ``ContinuousBlender``.
 
     Returns
     -------
     ContinuousBlender
-        Empty blender fed with 1 kg/h of A and 9 kg/h of B.
+        Unsolved blender fed with 1 kg/h of A and 9 kg/h of B.
     """
     blender = ContinuousBlender(num_compartments, *_rates(),
-                                blender_speed=speed_rpm / SECONDS_PER_MINUTE)
+                                blender_speed=speed_rpm / SECONDS_PER_MINUTE,
+                                **options)
     blender.Inlets = _streams(path)
 
     return blender
@@ -612,6 +616,91 @@ def test_feeds_and_speed_can_change_between_solves(path):
     # 1 kg/h of API in 5.5 kg/h.
     assert blender.result.mass_frac[-1, 0] == pytest.approx(
         1.0 / 5.5, rel=SOLVE_RTOL)
+
+
+def test_steady_start_holds_the_geometric_series(path):
+    blender = _blender(path, initial_holdup='steady_state')
+    times = np.array([0.0, 30.0, 200.0])  # [s]
+
+    time, states = blender.solve_unit(time_grid=times)
+
+    api = _steady_chain(API_FORWARD, API_BACKWARD, API_FLOW,
+                        NUM_COMPARTMENTS)  # [kg]
+    excipient = _steady_chain(EXCIPIENT_FORWARD, EXCIPIENT_BACKWARD,
+                              EXCIPIENT_FLOW, NUM_COMPARTMENTS)  # [kg]
+    # The start is a linear solve, exact but for its rounding.
+    np.testing.assert_allclose(states[0, :, 0], api, rtol=1e-10)
+    np.testing.assert_allclose(states[0, :, 1], excipient, rtol=1e-10)
+    # A stream replaces a zero fraction by the machine epsilon, so the
+    # species that are not fed hold some 1e-18 kg.
+    assert np.all(np.abs(states[0, :, 2:]) < 1e-15)
+    # Nothing changes afterwards, and the outlet is the combined feed from
+    # the first report on.
+    for row in (1, 2):
+        np.testing.assert_allclose(states[row, :, 0], api, rtol=SOLVE_RTOL)
+        np.testing.assert_allclose(states[row, :, 1], excipient,
+                                   rtol=SOLVE_RTOL)
+    np.testing.assert_allclose(blender.result.mass_flow,
+                               API_FLOW + EXCIPIENT_FLOW, rtol=SOLVE_RTOL)
+    np.testing.assert_allclose(blender.result.mass_frac[:, :2],
+                               np.tile([0.1, 0.9], (3, 1)), rtol=SOLVE_RTOL)
+
+
+def test_steady_start_applies_to_the_first_solve_only(path):
+    blender = _blender(path, initial_holdup='steady_state')
+    # Invalid arguments do not use up the steady start.
+    with pytest.raises(PharmaPyValueError):
+        blender.solve_unit(runtime=-1.0)
+    np.testing.assert_array_equal(blender.compartment_mass, 0.0)
+
+    blender.solve_unit(runtime=0.0)
+    steady = _steady_chain(EXCIPIENT_FORWARD, EXCIPIENT_BACKWARD,
+                           EXCIPIENT_FLOW, NUM_COMPARTMENTS)  # [kg]
+    np.testing.assert_allclose(blender.compartment_mass[:, 1], steady,
+                               rtol=1e-10)
+
+    # With the excipient halved, the next solve starts from that holdup,
+    # not from the steady state of the new feed. Exact: the holdup decays
+    # by the matrix exponential while the new feed fills in.
+    blender.Inlets = _streams(path, excipient_flow=0.5 * EXCIPIENT_FLOW)
+    elapsed = 5.0  # [s]
+    blender.solve_unit(runtime=elapsed)
+
+    matrix = _chain_matrix(EXCIPIENT_FORWARD, EXCIPIENT_BACKWARD,
+                           NUM_COMPARTMENTS)
+    feed = np.zeros(NUM_COMPARTMENTS)  # [kg/s]
+    feed[0] = 0.5 * EXCIPIENT_FLOW
+    expected = expm(matrix * elapsed) @ steady \
+        + _filled_from_empty(matrix, feed, elapsed)  # [kg]
+    np.testing.assert_allclose(blender.compartment_mass[:, 1], expected,
+                               rtol=SOLVE_RTOL)
+    # Far from the new steady state, which is half the old one.
+    assert blender.compartment_mass[0, 1] < 0.75 * steady[0]
+    assert blender.compartment_mass[-1, 1] > 0.9 * steady[-1]
+
+
+def test_steady_start_follows_the_blender_speed_of_the_first_solve(path):
+    blender = _blender(path, initial_holdup='steady_state')
+    blender.blender_speed = SLOW_SPEED_RPM / SECONDS_PER_MINUTE
+
+    blender.solve_unit(runtime=0.0)
+
+    # Rates at 200 rpm, by hand.
+    api = _steady_chain(1.1, 0.12, API_FLOW, NUM_COMPARTMENTS)  # [kg]
+    excipient = _steady_chain(0.598, 0.26, EXCIPIENT_FLOW,
+                              NUM_COMPARTMENTS)  # [kg]
+    np.testing.assert_allclose(blender.compartment_mass[:, 0], api,
+                               rtol=1e-10)
+    np.testing.assert_allclose(blender.compartment_mass[:, 1], excipient,
+                               rtol=1e-10)
+
+
+@pytest.mark.parametrize('holdup', ['full', 'Empty', 'steady', None, 1])
+def test_initial_holdup_must_be_a_known_choice(holdup):
+    with pytest.raises(PharmaPyValueError,
+                       match="'initial_holdup' must be one of"):
+        ContinuousBlender(NUM_COMPARTMENTS, *_rates(), blender_speed=1.0,
+                          initial_holdup=holdup)
 
 
 def test_stopped_feeds_empty_the_blender(path):

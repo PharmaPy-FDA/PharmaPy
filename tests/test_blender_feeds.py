@@ -90,8 +90,13 @@ def path(data_path):
     return str(data_path['flowsheet'] / 'compound_database.json')
 
 
-def _blender():
-    """Build an empty blender with the rates of the papers at 250 rpm.
+def _blender(**options):
+    """Build a blender with the rates of the papers at 250 rpm.
+
+    Parameters
+    ----------
+    **options
+        Other arguments of ``ContinuousBlender``.
 
     Returns
     -------
@@ -105,7 +110,7 @@ def _blender():
         0.0, [API_BACKWARD, EXCIPIENT_BACKWARD, *OTHER_BACKWARD])
 
     return ContinuousBlender(NUM_COMPARTMENTS, forward, backward,
-                             blender_speed=0.0)
+                             blender_speed=0.0, **options)
 
 
 def _sampled_stream(path, times, mass_flow, api_fraction):
@@ -412,6 +417,30 @@ def test_feed_keeps_its_last_sample_after_the_profile(path):
     assert blender.Outlet.mass_flow == pytest.approx(
         API_FLOW + EXCIPIENT_FLOW, rel=SOLVE_RTOL)
     assert blender.Outlet.mass_frac[0] == pytest.approx(0.1, rel=SOLVE_RTOL)
+
+
+def test_steady_start_takes_the_feed_at_the_start_of_the_solve(path):
+    blender = _blender(initial_holdup='steady_state')
+    # The feed doubles over the first 20 s.
+    start_flow = 0.5 * (API_FLOW + EXCIPIENT_FLOW)  # [kg/s]
+    blender.Inlets = _sampled_stream(path, [0.0, 20.0],
+                                     [start_flow, 2.0 * start_flow],
+                                     [0.1, 0.1])
+
+    blender.solve_unit(time_grid=[0.0, 300.0])
+
+    # At a steady state each species leaves as fast as it is fed, and its
+    # holdup is its feed times its mean residence time, 8.23 s and
+    # 23.07 s by the geometric series of ``test_blender_unit.py``.
+    result = blender.result
+    assert result.mass_flow[0] == pytest.approx(start_flow, rel=1e-10)
+    assert result.holdup[0, 0] / (0.1 * start_flow) == pytest.approx(
+        8.23, abs=0.005)
+    assert result.holdup[0, 1] / (0.9 * start_flow) == pytest.approx(
+        23.07, abs=0.005)
+    # The blender then follows the feed to twice that flow.
+    assert result.mass_flow[1] == pytest.approx(2.0 * start_flow,
+                                                rel=SOLVE_RTOL)
 
 
 def test_sampled_and_constant_inlets_add_up(path):
