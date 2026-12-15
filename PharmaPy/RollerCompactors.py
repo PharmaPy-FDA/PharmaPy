@@ -3,17 +3,25 @@
 Two counter-rotating rolls draw a powder into the gap between them and
 press it into a ribbon. The solid fraction of the ribbon follows from the
 hydraulic pressure on the rolls and the roll gap through the rolling theory
-of Johanson (1965).
+of Johanson (1965). A hopper above the rolls takes the difference between
+the powder fed and the ribbon produced.
 """
 
-from typing import Union
+from typing import Optional, Sequence, Tuple, Union
 
 import numpy as np
-from scipy.integrate import quad
+from scipy.integrate import quad, solve_ivp
 from scipy.optimize import brentq
 
-from PharmaPy.Errors import PharmaPyValueError
-from PharmaPy.Feeders import _require_finite
+from PharmaPy.Errors import (PharmaPyNonImplementedError,
+                             PharmaPySpecificationError, PharmaPyTypeError,
+                             PharmaPyValueError)
+from PharmaPy.Feeders import (SOLVER_ATOL, SOLVER_METHOD, SOLVER_RTOL,
+                              _attach_outlet_profile, _require_finite,
+                              _resolve_solve_times)
+from PharmaPy.Phases import SolidPhase, eps as ZERO_SENTINEL
+from PharmaPy.Results import DynamicResult
+from PharmaPy.Streams import SolidStream
 
 # [Pa], pressure that makes the peak pressure dimensionless in the
 # compaction power law: Eq. 9 of Huang et al. (2024) divides it by 1 MPa.
@@ -26,9 +34,9 @@ REFERENCE_PRESSURE = 1.0e6
 NIP_ANGLE_SAMPLES = 181
 
 
-def _require_nonnegative(name: str, values: Union[float, np.ndarray]
-                         ) -> np.ndarray:
-    """Return an operating variable after checking that it is not negative.
+def _require_values(name: str, values: Union[float, np.ndarray],
+                    positive: bool = False) -> np.ndarray:
+    """Return an operating variable after checking its range.
 
     Parameters
     ----------
@@ -36,6 +44,9 @@ def _require_nonnegative(name: str, values: Union[float, np.ndarray]
         Name of the variable used in the error message.
     values : float or numpy.ndarray
         Values of the variable, in its own unit, any shape.
+    positive : bool, optional
+        If True the values must exceed zero; otherwise (default) they may
+        equal it.
 
     Returns
     -------
@@ -46,18 +57,41 @@ def _require_nonnegative(name: str, values: Union[float, np.ndarray]
     Raises
     ------
     PharmaPyValueError
-        If a value is not a finite real number or is negative.
+        If a value is not a finite real number or is below the bound.
     """
     try:
         array = np.asarray(values, dtype=float)
     except (TypeError, ValueError):
         array = np.array(np.nan)
 
-    if not np.all(np.isfinite(array)) or np.any(array < 0):
+    in_range = array > 0 if positive else array >= 0
+    if not np.all(np.isfinite(array)) or not np.all(in_range):
+        bound = 'positive' if positive else 'not negative'
         raise PharmaPyValueError(
-            f"'{name}' must be finite and not negative; got {values!r}.")
+            f"'{name}' must be finite and {bound}; got {values!r}.")
 
     return array
+
+
+def _present_fractions(powder: SolidPhase) -> np.ndarray:
+    """Read the mass fractions of a powder with absent species as zeros.
+
+    Parameters
+    ----------
+    powder : SolidPhase
+        A solid phase or stream.
+
+    Returns
+    -------
+    numpy.ndarray
+        Mass fractions [-], shape (num_species,). A phase stores an absent
+        species at the zero sentinel of ``PharmaPy.Phases``, machine
+        epsilon; it is returned as zero, so that the species stays absent
+        when two powders mix and needs no solid density.
+    """
+    mass_frac = np.asarray(powder.mass_frac, dtype=float)  # [-]
+
+    return np.where(mass_frac <= ZERO_SENTINEL, 0.0, mass_frac)
 
 
 class JohansonCompaction:
@@ -197,6 +231,9 @@ class JohansonCompaction:
                 'must be at most 1; got '
                 f'{self.preconsolidation_solid_fraction:g}.')
 
+        # Last force factor and the values it was evaluated for.
+        self._force_factor_memo = None
+
     @property
     def entry_angle(self) -> float:
         """Angular position at which the slip region starts [rad].
@@ -316,9 +353,22 @@ class JohansonCompaction:
         ------
         PharmaPyValueError
             As for ``nip_angle``.
+
+        Notes
+        -----
+        The last value is kept with the gap and the parameters it depends
+        on, so that repeated evaluations at one gap, as in the integration
+        of a unit, cost one root search and one quadrature.
         """
-        nip = self.nip_angle(roll_gap)  # [rad]
-        gap_ratio = float(roll_gap) / self.roll_diameter  # [-]
+        gap = _require_finite('roll_gap', roll_gap)  # [m]
+        key = (gap, self.roll_diameter, self.effective_friction_angle,
+               self.wall_friction_angle, self.compressibility)
+        if self._force_factor_memo is not None \
+                and self._force_factor_memo[0] == key:
+            return self._force_factor_memo[1]
+
+        nip = self.nip_angle(gap)  # [rad]
+        gap_ratio = gap / self.roll_diameter  # [-]
         exponent = self.compressibility  # [-]
 
         def stress_arm(angle: float) -> float:
@@ -339,7 +389,10 @@ class JohansonCompaction:
             return ((gap_ratio / ((1 + gap_ratio - cosine) * cosine))
                     ** exponent * cosine)
 
-        return float(quad(stress_arm, 0.0, nip)[0])
+        factor = float(quad(stress_arm, 0.0, nip)[0])  # [-]
+        self._force_factor_memo = (key, factor)
+
+        return factor
 
     def peak_pressure(self, roll_pressure: Union[float, np.ndarray],
                       roll_gap: float) -> Union[float, np.ndarray]:
@@ -363,8 +416,7 @@ class JohansonCompaction:
             If ``roll_pressure`` is not finite or is negative, or as for
             ``nip_angle``.
         """
-        pressure = _require_nonnegative('roll_pressure',
-                                        roll_pressure)  # [Pa]
+        pressure = _require_values('roll_pressure', roll_pressure)  # [Pa]
         roll_force = pressure * self.roll_force_coefficient  # [N]
 
         return (2 * roll_force / (self.roll_width * self.roll_diameter
@@ -438,7 +490,8 @@ class JohansonCompaction:
     def mass_throughput(self, roll_pressure: Union[float, np.ndarray],
                         roll_gap: float,
                         roll_speed: Union[float, np.ndarray],
-                        true_density: float) -> Union[float, np.ndarray]:
+                        true_density: Union[float, np.ndarray]
+                        ) -> Union[float, np.ndarray]:
         """Evaluate the mass flow of powder through the gap.
 
         Parameters
@@ -450,14 +503,15 @@ class JohansonCompaction:
         roll_speed : float or numpy.ndarray
             Rotation speed of the rolls [rev/s], of a shape that broadcasts
             with ``roll_pressure``.
-        true_density : float
-            True (pore-free) density of the powder [kg/m**3].
+        true_density : float or numpy.ndarray
+            True (pore-free) density of the powder [kg/m**3], of a shape
+            that broadcasts with the other two.
 
         Returns
         -------
         float or numpy.ndarray
             Mass flow of ribbon [kg/s], with the broadcast shape of
-            ``roll_pressure`` and ``roll_speed``.
+            ``roll_pressure``, ``roll_speed`` and ``true_density``.
 
         Raises
         ------
@@ -466,8 +520,9 @@ class JohansonCompaction:
             ``true_density`` is not finite and positive, or as for
             ``gap_solid_fraction``.
         """
-        speed = _require_nonnegative('roll_speed', roll_speed)  # [rev/s]
-        density = _require_finite('true_density', true_density)  # [kg/m**3]
+        speed = _require_values('roll_speed', roll_speed)  # [rev/s]
+        density = _require_values('true_density', true_density,
+                                  positive=True)  # [kg/m**3]
         solid_fraction = self.gap_solid_fraction(roll_pressure,
                                                  roll_gap)  # [-]
 
@@ -477,3 +532,664 @@ class JohansonCompaction:
                            + self.gap_compensation))  # [m**3/rev]
 
         return strip_volume * speed * density * solid_fraction
+
+
+class RollerCompactor:
+    """Roller compactor with a feed hopper, in gap-controlled operation.
+
+    The powder falls into a well-mixed hopper above the rolls. The rolls
+    draw it out at the mass throughput of the compaction law and deliver it
+    as a ribbon. With ``m_i`` the mass of species ``i`` in the hopper [kg]::
+
+        dm_i/dt = F_in,i - ribbon_flow * m_i / sum(m)
+        ribbon_flow = compaction.mass_throughput(
+            roll_pressure, roll_gap, roll_speed, true_density)
+
+        tau_p * d(roll_pressure)/dt = roll_pressure_setpoint - roll_pressure
+        tau_w * d(roll_speed)/dt = roll_speed_setpoint - roll_speed
+
+    with ``F_in,i`` the feed of the species [kg/s] and ``true_density`` the
+    solid density of the hopper powder [kg/m**3], from the solid densities
+    of its species with additive volumes. The ribbon has the composition
+    of the hopper, the solid fraction that the compaction law gives at the
+    roll pressure and the gap, and that solid fraction times the true
+    density as its envelope density.
+
+    The two first-order lags are Eqs. 12 and 13 of Hsu, Reklaitis and
+    Venkatasubramanian (2010, J. Pharm. Innov. 5:14-23), used in Appendix C
+    of Shahab et al. (2026, Comput. Chem. Eng. 209:109593). Hsu et al. use
+    time constants of 6 s and Shahab et al. of 3 s; neither is a measured
+    value of a particular compactor.
+
+    Assumptions: the compactor holds its roll gap at ``roll_gap``, as the
+    gap control of the machine does by moving the feed screw, which is not
+    modelled, so the rolls set the throughput and the hopper takes the
+    difference from the feed; the hopper is well mixed and has no capacity
+    limit; the stress and the density between the rolls follow the roll
+    pressure without delay; there is no energy balance, so the ribbon takes
+    the temperature and pressure of the inlet; and the powder carries no
+    size distribution.
+
+    Parameters
+    ----------
+    compaction : JohansonCompaction
+        Compaction law of the powder in this compactor.
+    roll_gap : float
+        Smallest distance between the two rolls [m]. It can be reassigned
+        between solves.
+    roll_pressure_setpoint : float
+        Setpoint of the hydraulic pressure on the rolls [Pa], zero or
+        positive. It can be reassigned between solves.
+    roll_speed_setpoint : float
+        Setpoint of the rotation speed of the rolls [rev/s], zero or
+        positive. It can be reassigned between solves.
+    pressure_time_constant : float
+        Time constant ``tau_p`` of the roll pressure [s].
+    speed_time_constant : float
+        Time constant ``tau_w`` of the roll speed [s].
+
+    Attributes
+    ----------
+    roll_pressure : float
+        Hydraulic pressure on the rolls [Pa]. It starts at its setpoint.
+    roll_speed : float
+        Rotation speed of the rolls [rev/s]. It starts at its setpoint.
+    hopper_mass : numpy.ndarray or None
+        Mass of each species in the hopper [kg], shape (num_species,). None
+        until ``Inlet`` or ``Phases`` is assigned; zero without a charge.
+    elapsed_time : float
+        Time the compactor has been solved for [s].
+
+    Raises
+    ------
+    PharmaPyTypeError
+        If ``compaction`` is not a ``JohansonCompaction``.
+    PharmaPyValueError
+        If the gap or a time constant is not finite and positive, or a
+        setpoint is not finite or is negative.
+    """
+
+    def __init__(self, compaction: JohansonCompaction, roll_gap: float,
+                 roll_pressure_setpoint: float, roll_speed_setpoint: float,
+                 pressure_time_constant: float,
+                 speed_time_constant: float) -> None:
+        if not isinstance(compaction, JohansonCompaction):
+            raise PharmaPyTypeError(
+                "'compaction' must be a JohansonCompaction; got "
+                f'{type(compaction).__name__}.')
+
+        self.compaction = compaction
+        self.roll_gap = roll_gap
+        self.roll_pressure_setpoint = roll_pressure_setpoint
+        self.roll_speed_setpoint = roll_speed_setpoint
+        self.pressure_time_constant = _require_finite(
+            'pressure_time_constant', pressure_time_constant)  # [s]
+        self.speed_time_constant = _require_finite(
+            'speed_time_constant', speed_time_constant)  # [s]
+
+        self.roll_pressure = self.roll_pressure_setpoint  # [Pa]
+        self.roll_speed = self.roll_speed_setpoint  # [rev/s]
+        self.hopper_mass = None  # [kg]
+        self.elapsed_time = 0.0  # [s]
+        self._Inlet = None
+        self._Phases = None
+        self._solved = False
+
+    @property
+    def roll_gap(self) -> float:
+        """Smallest distance between the two rolls [m]."""
+        return self._roll_gap
+
+    @roll_gap.setter
+    def roll_gap(self, gap: float) -> None:
+        """Set the roll gap.
+
+        Parameters
+        ----------
+        gap : float
+            Smallest distance between the two rolls [m], positive.
+
+        Raises
+        ------
+        PharmaPyValueError
+            If the gap is not finite and positive.
+        """
+        self._roll_gap = _require_finite('roll_gap', gap)  # [m]
+
+    @property
+    def roll_pressure_setpoint(self) -> float:
+        """Setpoint of the hydraulic pressure on the rolls [Pa]."""
+        return self._roll_pressure_setpoint
+
+    @roll_pressure_setpoint.setter
+    def roll_pressure_setpoint(self, pressure: float) -> None:
+        """Set the roll pressure that the compactor moves to.
+
+        Parameters
+        ----------
+        pressure : float
+            Hydraulic pressure on the rolls [Pa], zero or positive.
+
+        Raises
+        ------
+        PharmaPyValueError
+            If the pressure is not finite or is negative.
+        """
+        self._roll_pressure_setpoint = _require_finite(
+            'roll_pressure_setpoint', pressure, strict=False)  # [Pa]
+
+    @property
+    def roll_speed_setpoint(self) -> float:
+        """Setpoint of the rotation speed of the rolls [rev/s]."""
+        return self._roll_speed_setpoint
+
+    @roll_speed_setpoint.setter
+    def roll_speed_setpoint(self, speed: float) -> None:
+        """Set the roll speed that the compactor moves to.
+
+        Parameters
+        ----------
+        speed : float
+            Rotation speed of the rolls [rev/s], zero or positive.
+
+        Raises
+        ------
+        PharmaPyValueError
+            If the speed is not finite or is negative.
+        """
+        self._roll_speed_setpoint = _require_finite(
+            'roll_speed_setpoint', speed, strict=False)  # [rev/s]
+
+    def _check_powder(self, powder: SolidPhase, other: Optional[SolidPhase],
+                      role: str) -> None:
+        """Check a powder against what the compactor already holds.
+
+        Parameters
+        ----------
+        powder : SolidPhase
+            The inlet stream or the hopper charge being assigned.
+        other : SolidPhase or None
+            The hopper charge or the inlet stream assigned before, if any.
+        role : str
+            ``'inlet'`` or ``'hopper charge'``, for the error messages.
+
+        Raises
+        ------
+        PharmaPyValueError
+            If the species differ from those of the compactor.
+        PharmaPyNonImplementedError
+            If the powder carries a size distribution, or its temperature
+            or pressure differs from that of ``other``.
+        """
+        species = list(powder.name_species)
+        if self.hopper_mass is not None and species != self.name_species:
+            raise PharmaPyValueError(
+                f'The {role} must keep the species of the roller compactor, '
+                f'{self.name_species}; got {species}.')
+        if hasattr(powder, 'distrib'):
+            raise PharmaPyNonImplementedError(
+                'RollerCompactor does not transport a particle size '
+                f'distribution: give a {role} without one.')
+        if other is not None and (powder.temp != other.temp
+                                  or powder.pres != other.pres):
+            raise PharmaPyNonImplementedError(
+                'RollerCompactor has no energy balance: the inlet and the '
+                'hopper charge must share one temperature and pressure; got '
+                f'{powder.temp:g} K, {powder.pres:g} Pa and '
+                f'{other.temp:g} K, {other.pres:g} Pa.')
+
+    @property
+    def Inlet(self) -> Optional[SolidStream]:
+        """Powder stream that feeds the hopper, or None."""
+        return self._Inlet
+
+    @Inlet.setter
+    def Inlet(self, inlet: SolidStream) -> None:
+        """Assign the powder stream that feeds the hopper.
+
+        Parameters
+        ----------
+        inlet : SolidStream
+            Powder stream with a mass flow [kg/s] of zero or more.
+
+        Raises
+        ------
+        PharmaPyTypeError
+            If the inlet is not a ``SolidStream``.
+        PharmaPyValueError
+            If its mass flow is not finite or is negative, or its species
+            differ from those of the compactor.
+        PharmaPyNonImplementedError
+            If the inlet carries a size distribution or the profiles of a
+            solved unit (``time_upstream``), or differs from the hopper
+            charge in temperature or pressure.
+
+        Notes
+        -----
+        The first assignment of ``Inlet`` or ``Phases`` fixes the species.
+        A later inlet keeps the hopper content, so that the feed can change
+        between solves.
+        """
+        if not isinstance(inlet, SolidStream):
+            raise PharmaPyTypeError(
+                "'Inlet' takes one SolidStream; got "
+                f'{type(inlet).__name__}.')
+
+        _require_finite('mass_flow of the inlet', inlet.mass_flow,
+                        strict=False)
+        charge = None if self._Phases is None else self._Phases[0]
+        self._check_powder(inlet, charge, 'inlet')
+        if getattr(inlet, 'time_upstream', None) is not None:
+            raise PharmaPyNonImplementedError(
+                'RollerCompactor does not read the profiles of a solved '
+                "unit yet: give an inlet without 'time_upstream'.")
+
+        self._Inlet = inlet
+        if self.hopper_mass is None:
+            self.name_species = list(inlet.name_species)
+            self.hopper_mass = np.zeros(len(self.name_species))  # [kg]
+            self.nomenclature()
+
+    @property
+    def Phases(self) -> Optional[list]:
+        """Powder charged to the hopper, as a one-entry list, or None."""
+        return self._Phases
+
+    @Phases.setter
+    def Phases(self, phase: Union[SolidPhase, Sequence[SolidPhase]]) -> None:
+        """Charge the hopper with powder before the first solve.
+
+        Parameters
+        ----------
+        phase : SolidPhase or sequence of one SolidPhase
+            Powder with its mass [kg], positive, and mass fractions [-].
+
+        Raises
+        ------
+        PharmaPyTypeError
+            If ``phase`` is not one ``SolidPhase``. A ``SolidStream`` is
+            refused because its mass is a flow [kg/s].
+        PharmaPyValueError
+            If the powder mass is not finite and positive, or its species
+            differ from those of the compactor.
+        PharmaPyNonImplementedError
+            If the charge carries a size distribution, or differs from the
+            inlet in temperature or pressure.
+        PharmaPySpecificationError
+            If the compactor has already been solved: its hopper content is
+            then a result, which a charge would overwrite.
+
+        Notes
+        -----
+        Without a charge the hopper starts empty. ``hopper_mass`` becomes
+        the mass of the charge times its mass fractions; the compactor does
+        not change the phase object.
+        """
+        phases = list(phase) if isinstance(phase, (list, tuple)) else [phase]
+        is_charge = len(phases) == 1 and isinstance(
+            phases[0], SolidPhase) and not isinstance(phases[0], SolidStream)
+        if not is_charge:
+            received = ', '.join(type(item).__name__ for item in phases)
+            raise PharmaPyTypeError(
+                'RollerCompactor.Phases takes one SolidPhase, the powder '
+                f'charged to the hopper; got {received or "an empty list"}.')
+        if self._solved:
+            raise PharmaPySpecificationError(
+                'RollerCompactor has been solved: its hopper content '
+                f'({self.hopper_mass.sum():g} kg) is a result, and a charge '
+                'would overwrite it. Charge the hopper before the first '
+                'solve.')
+
+        charge = phases[0]
+        mass = _require_finite('mass of the hopper charge',
+                               charge.mass)  # [kg]
+        self._check_powder(charge, self._Inlet, 'hopper charge')
+
+        self._Phases = phases
+        self.name_species = list(charge.name_species)
+        self.hopper_mass = mass * _present_fractions(charge)  # [kg]
+        self.nomenclature()
+
+    def nomenclature(self) -> None:
+        """Declare the states and the quantities derived from them.
+
+        Notes
+        -----
+        The differential states are the mass of each species in the hopper
+        [kg], the roll pressure [Pa] and the roll speed [rev/s]. The ribbon
+        mass flow [kg/s], its mass fractions [-], its solid fraction [-]
+        and its envelope density [kg/m**3] are functions of them.
+        """
+        species = self.name_species
+        self.states_di = {
+            'hopper_mass': {'type': 'diff', 'dim': len(species),
+                            'index': species, 'units': 'kg'},
+            'roll_pressure': {'type': 'diff', 'dim': 1, 'units': 'Pa'},
+            'roll_speed': {'type': 'diff', 'dim': 1, 'units': 'rev/s'}}
+        self.fstates_di = {
+            'mass_flow': {'type': 'alg', 'dim': 1, 'units': 'kg/s'},
+            'mass_frac': {'type': 'alg', 'dim': len(species),
+                          'index': species, 'units': ''},
+            'solid_fraction': {'type': 'alg', 'dim': 1, 'units': ''},
+            'ribbon_density': {'type': 'alg', 'dim': 1,
+                               'units': 'kg/m**3'}}
+
+        self.name_states = list(self.states_di)
+        self.dim_states = [entry['dim'] for entry in self.states_di.values()]
+
+    def _ribbon(self, hopper: np.ndarray,
+                pressure: Union[float, np.ndarray],
+                speed: Union[float, np.ndarray], empty_frac: np.ndarray
+                ) -> Tuple[Union[float, np.ndarray], np.ndarray,
+                           Union[float, np.ndarray]]:
+        """Evaluate the ribbon that the rolls draw from the hopper.
+
+        Parameters
+        ----------
+        hopper : numpy.ndarray
+            Mass of each species in the hopper [kg], shape (num_species,)
+            or (num_times, num_species).
+        pressure : float or numpy.ndarray
+            Hydraulic pressure on the rolls [Pa], a scalar or shape
+            (num_times,).
+        speed : float or numpy.ndarray
+            Rotation speed of the rolls [rev/s], with the shape of
+            ``pressure``.
+        empty_frac : numpy.ndarray
+            Mass fractions that the ribbon takes where the hopper is empty
+            [-], shape (num_species,): those of the feed, which then passes
+            straight to the rolls.
+
+        Returns
+        -------
+        mass_flow : float or numpy.ndarray
+            Mass flow of ribbon [kg/s], with the shape of ``pressure``.
+        mass_frac : numpy.ndarray
+            Mass fractions of the ribbon [-], with the shape of ``hopper``.
+        true_density : float or numpy.ndarray
+            Solid density of the ribbon powder [kg/m**3], with the shape of
+            ``pressure``.
+
+        Raises
+        ------
+        PharmaPyValueError
+            If the compaction law gives a solid fraction above 1 at the
+            gap.
+        """
+        total = hopper.sum(axis=-1, keepdims=True)  # [kg]
+        holds = total > 0
+        mass_frac = np.where(holds, hopper / np.where(holds, total, 1.0),
+                             empty_frac)  # [-]
+        true_density = self._Inlet.getDensity(
+            mass_frac=mass_frac)  # [kg/m**3]
+        mass_flow = self.compaction.mass_throughput(
+            pressure, self.roll_gap, speed, true_density)  # [kg/s]
+
+        return mass_flow, mass_frac, true_density
+
+    def unit_model(self, time: float, states: np.ndarray, feed: np.ndarray,
+                   empty_frac: np.ndarray) -> np.ndarray:
+        """Evaluate the hopper balances and the two lags.
+
+        Parameters
+        ----------
+        time : float
+            Time [s]. The model does not depend on it.
+        states : numpy.ndarray
+            Mass of each species in the hopper [kg], then the roll pressure
+            [Pa] and the roll speed [rev/s], shape (num_species + 2,).
+        feed : numpy.ndarray
+            Feed of each species to the hopper [kg/s], shape
+            (num_species,).
+        empty_frac : numpy.ndarray
+            Mass fractions of the ribbon while the hopper is empty [-],
+            shape (num_species,).
+
+        Returns
+        -------
+        numpy.ndarray
+            Rate of change of the hopper masses [kg/s], of the roll
+            pressure [Pa/s] and of the roll speed [rev/s**2], in the order
+            of ``states``.
+
+        Raises
+        ------
+        PharmaPyValueError
+            If the compaction law gives a solid fraction above 1 at the
+            gap.
+        """
+        hopper = states[:-2]  # [kg]
+        pressure, speed = states[-2], states[-1]  # [Pa], [rev/s]
+        # The solver may try values a rounding below zero on the way to a
+        # setpoint of zero; neither variable goes below it.
+        mass_flow, mass_frac, _ = self._ribbon(
+            hopper, max(pressure, 0.0), max(speed, 0.0), empty_frac)
+
+        rate = np.empty_like(states)
+        rate[:-2] = feed - mass_flow * mass_frac  # [kg/s]
+        rate[-2] = ((self.roll_pressure_setpoint - pressure)
+                    / self.pressure_time_constant)  # [Pa/s]
+        rate[-1] = ((self.roll_speed_setpoint - speed)
+                    / self.speed_time_constant)  # [rev/s**2]
+
+        return rate
+
+    def solve_unit(self, runtime: Optional[float] = None,
+                   time_grid: Optional[Sequence[float]] = None,
+                   rtol: float = SOLVER_RTOL, atol: float = SOLVER_ATOL
+                   ) -> Tuple[np.ndarray, np.ndarray]:
+        """Integrate the compactor from its current state.
+
+        Parameters
+        ----------
+        runtime : float, optional
+            Duration of the solve [s], zero or positive. The solver chooses
+            the reported times.
+        time_grid : sequence of float, optional
+            Times to report [s], strictly increasing, on the time axis of
+            the compactor, which starts at zero and continues over
+            consecutive solves. The solve runs from the elapsed time and
+            ends at the last one. Give ``runtime`` or ``time_grid``.
+        rtol : float, optional
+            Relative tolerance of the states [-].
+        atol : float, optional
+            Absolute tolerance of the hopper masses [kg], of the roll
+            pressure [Pa] and of the roll speed [rev/s]. The default is far
+            below the values of all three, so the relative tolerance
+            governs.
+
+        Returns
+        -------
+        time : numpy.ndarray
+            Reported times [s], shape (num_times,).
+        states : numpy.ndarray
+            Mass of each species in the hopper [kg], then the roll pressure
+            [Pa] and the roll speed [rev/s], shape
+            (num_times, num_species + 2).
+
+        Raises
+        ------
+        PharmaPySpecificationError
+            If no stream has been assigned to ``Inlet``, or the hopper is
+            empty and the inlet carries no flow, so that there is nothing
+            to compact.
+        PharmaPyValueError
+            If the time arguments or tolerances are invalid, the compaction
+            law gives a solid fraction above 1 at the gap at the roll
+            pressure or at its setpoint, or the hopper is empty at the
+            start with a feed below the throughput, or runs empty before
+            the end time.
+        RuntimeError
+            If the solver fails.
+
+        Notes
+        -----
+        The final hopper content, roll pressure, roll speed and time become
+        the initial conditions of the next call, so that a setpoint
+        reassigned between two solves is approached through its lag.
+        Invalid arguments, an empty hopper and a solver failure raise
+        before anything is published, so the compactor is left as it was. A
+        zero duration reports the current state without integrating.
+        """
+        if self._Inlet is None:
+            raise PharmaPySpecificationError(
+                'RollerCompactor has no feed: assign a SolidStream to '
+                "'Inlet' before solving.")
+
+        report_times, final_time = _resolve_solve_times(
+            self.elapsed_time, runtime, time_grid, 'roller compactor')
+        rtol = _require_finite('rtol', rtol)  # [-]
+        atol = _require_finite('atol', atol)  # [kg], [Pa], [rev/s]
+
+        feed = self._Inlet.mass_flow * _present_fractions(
+            self._Inlet)  # [kg/s]
+        feed_total = feed.sum()  # [kg/s]
+        hopper_total = self.hopper_mass.sum()  # [kg]
+        if feed_total == 0 and hopper_total == 0:
+            raise PharmaPySpecificationError(
+                'RollerCompactor is empty and its inlet carries no flow: '
+                'there is nothing to compact.')
+
+        # The roll pressure moves monotonically to its setpoint, so the
+        # larger of the two bounds the solid fraction during the solve.
+        self.compaction.gap_solid_fraction(
+            max(self.roll_pressure, self.roll_pressure_setpoint),
+            self.roll_gap)
+
+        empty_frac = feed / feed_total if feed_total > 0 \
+            else self.hopper_mass / hopper_total  # [-]
+        initial = np.concatenate(
+            [self.hopper_mass, [self.roll_pressure, self.roll_speed]])
+        start_time = self.elapsed_time  # [s]
+        if hopper_total == 0:
+            throughput = self._ribbon(self.hopper_mass, self.roll_pressure,
+                                      self.roll_speed, empty_frac)[0]
+            if throughput > feed_total:
+                raise PharmaPyValueError(
+                    'The hopper is empty and the rolls would draw '
+                    f'{throughput:g} kg/s, more than the feed of '
+                    f'{feed_total:g} kg/s. Charge the hopper, raise the '
+                    'feed, or lower the roll speed or the roll gap.')
+
+        if final_time == start_time:
+            time = np.array([final_time])  # [s]
+            states = initial[np.newaxis].copy()
+        else:
+            def hopper_content(time: float, states: np.ndarray,
+                               *arguments: np.ndarray) -> float:
+                """Hopper mass above the level that counts as run empty.
+
+                Parameters
+                ----------
+                time : float
+                    Time [s].
+                states : numpy.ndarray
+                    States of ``unit_model``.
+                *arguments : numpy.ndarray
+                    Other arguments of ``unit_model``, not used.
+
+                Returns
+                -------
+                float
+                    Hopper mass plus the absolute tolerance [kg]: negative
+                    once the hopper mass is below zero by more than the
+                    integration error. A hopper that stays empty, because
+                    the rolls draw exactly the feed, does not cross it.
+                """
+                return states[:-2].sum() + atol
+
+            hopper_content.terminal = True
+            hopper_content.direction = -1
+
+            solution = solve_ivp(
+                self.unit_model, (start_time, final_time), initial,
+                method=SOLVER_METHOD, t_eval=report_times,
+                events=hopper_content, args=(feed, empty_frac), rtol=rtol,
+                atol=atol)
+            if solution.status == -1:
+                raise RuntimeError(
+                    'The roller compactor integration failed: '
+                    + solution.message)
+            if solution.t_events[0].size > 0:
+                raise PharmaPyValueError(
+                    f'The hopper runs empty at {solution.t_events[0][0]:g} '
+                    f's, before the end of the solve at {final_time:g} s: '
+                    'the rolls draw more than the feed. Charge the hopper, '
+                    'raise the feed, or lower the roll speed or the roll '
+                    'gap.')
+
+            time = solution.t  # [s]
+            states = solution.y.T
+
+        self.retrieve_results(time, states, empty_frac)
+
+        return time, states
+
+    def retrieve_results(self, time: np.ndarray, states: np.ndarray,
+                         empty_frac: np.ndarray) -> None:
+        """Publish the profiles, the final state and the ribbon stream.
+
+        Parameters
+        ----------
+        time : numpy.ndarray
+            Reported times [s], shape (num_times,).
+        states : numpy.ndarray
+            Mass of each species in the hopper [kg], then the roll pressure
+            [Pa] and the roll speed [rev/s], shape
+            (num_times, num_species + 2).
+        empty_frac : numpy.ndarray
+            Mass fractions of the ribbon while the hopper is empty [-],
+            shape (num_species,).
+
+        Notes
+        -----
+        ``result`` holds ``time`` [s], ``hopper_mass`` [kg] with shape
+        (num_times, num_species), ``roll_pressure`` [Pa], ``roll_speed``
+        [rev/s], and of the ribbon the ``mass_flow`` [kg/s], the
+        ``mass_frac`` [-] with shape (num_times, num_species), the
+        ``solid_fraction`` [-] after relaxation and the envelope density
+        ``ribbon_density`` [kg/m**3]. ``Outlet`` is a ``SolidStream`` with
+        the final mass flow and mass fractions and the temperature and
+        pressure of the inlet. Its ``solid_fraction`` attribute is the final
+        ribbon solid fraction [-]. It also carries the profiles of this
+        solve, see ``PharmaPy.Feeders._attach_outlet_profile``, with the
+        ribbon solid fraction [-] under ``'solid_fraction'``, shape
+        (num_times,).
+        """
+        hopper = states[:, :-2]  # [kg]
+        # The lags do not cross zero; a rounding below it is removed.
+        pressure = np.maximum(states[:, -2], 0.0)  # [Pa]
+        speed = np.maximum(states[:, -1], 0.0)  # [rev/s]
+        mass_flow, mass_frac, true_density = self._ribbon(
+            hopper, pressure, speed, empty_frac)
+        solid_fraction = self.compaction.ribbon_solid_fraction(
+            pressure, self.roll_gap)  # [-]
+
+        profiles = {'time': time, 'hopper_mass': hopper,
+                    'roll_pressure': pressure, 'roll_speed': speed,
+                    'mass_flow': mass_flow, 'mass_frac': mass_frac,
+                    'solid_fraction': solid_fraction,
+                    'ribbon_density': solid_fraction * true_density}
+        self.result = DynamicResult(self.states_di, self.fstates_di,
+                                    **profiles)
+        self.outputs = profiles
+
+        self.hopper_mass = hopper[-1].copy()  # [kg]
+        self.roll_pressure = float(pressure[-1])  # [Pa]
+        self.roll_speed = float(speed[-1])  # [rev/s]
+        self.elapsed_time = float(time[-1])  # [s]
+        self._solved = True
+
+        inlet = self._Inlet
+        final_flow = float(mass_flow[-1])  # [kg/s]
+        self.Outlet = SolidStream(
+            inlet.path_data, temp=inlet.temp, pres=inlet.pres,
+            mass_flow=final_flow, mass_frac=mass_frac[-1].copy(),
+            temp_ref=inlet.temp_ref)
+        if not hasattr(self.Outlet, 'vol'):
+            # A stream built from its composition gains a volume flow with
+            # its mass flow.
+            self.Outlet.updatePhase(mass_flow=final_flow)
+        self.Outlet.solid_fraction = float(solid_fraction[-1])  # [-]
+        _attach_outlet_profile(self.Outlet, time, mass_flow, mass_frac)
+        self.Outlet.y_upstream['solid_fraction'] = solid_fraction.copy()

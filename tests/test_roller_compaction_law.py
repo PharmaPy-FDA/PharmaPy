@@ -428,6 +428,38 @@ def test_solid_fraction_above_one_is_refused():
             law.mass_throughput(pressures, HAND_GAP, 0.1, TRUE_DENSITY)
 
 
+def test_force_factor_follows_parameters_changed_after_a_call():
+    """The force factor is kept between calls; a new parameter renews it."""
+    law = _hand_law(compressibility=1.0)
+    first = law.force_factor(HAND_GAP)  # [-]
+    assert law.force_factor(HAND_GAP) == first
+
+    narrow_gap = 0.5 * HAND_GAP  # [m]
+    assert law.force_factor(narrow_gap) == pytest.approx(
+        _hand_law(compressibility=1.0).force_factor(narrow_gap),
+        rel=ALGEBRAIC_RTOL)
+    assert law.force_factor(narrow_gap) < 0.8 * first
+
+    # The compressibility goes last: at 4 the stress near the nip angle is
+    # too small for a friction angle to move the force factor.
+    changes = dict(effective_friction_angle=np.radians(50.0),
+                   wall_friction_angle=np.radians(25.0),
+                   roll_diameter=2 * HAND_DIAMETER,
+                   compressibility=HAND_COMPRESSIBILITY)
+    applied = dict(compressibility=1.0)
+    for name, value in changes.items():
+        before = law.force_factor(HAND_GAP)  # [-]
+        setattr(law, name, value)
+        applied[name] = value
+
+        expected = _hand_law(**applied).force_factor(HAND_GAP)  # [-]
+        assert law.force_factor(HAND_GAP) == pytest.approx(
+            expected, rel=ALGEBRAIC_RTOL)
+        # Each change moves the force factor, the effective friction
+        # angle the least, by 0.7 %: a value kept from before would show.
+        assert abs(expected / before - 1) > 5e-3
+
+
 def test_throughput_is_the_strip_that_the_rolls_carry_through_the_gap():
     compensation = 0.5e-3  # [m]
     law = _hand_law(gap_compensation=compensation)
@@ -454,6 +486,25 @@ def test_throughput_is_the_strip_that_the_rolls_carry_through_the_gap():
     assert flow == pytest.approx(
         ribbon_density * ribbon_thickness * HAND_WIDTH * surface_speed,
         rel=ALGEBRAIC_RTOL)
+
+
+def test_throughput_follows_the_true_density_of_each_powder():
+    law = _hand_law()
+    roll_pressure = 30.0 * PASCAL_PER_BAR  # [Pa]
+    roll_speed = 0.1  # [rev/s]
+    densities = np.array([900.0, 1200.0, 1500.0])  # [kg/m**3]
+
+    at_gap = law.gap_solid_fraction(roll_pressure, HAND_GAP)  # [-]
+    # A strip of 0.1 * pi m by 0.05 m by 2.0 mm per revolution at
+    # 0.1 rev/s: 3.1416e-6 m**3/s through the gap.
+    strip_flow = 3.141592653589793e-6  # [m**3/s]
+
+    flow = law.mass_throughput(roll_pressure, HAND_GAP, roll_speed,
+                               densities)  # [kg/s]
+
+    assert flow.shape == (3,)
+    np.testing.assert_allclose(flow, strip_flow * densities * at_gap,
+                               rtol=ALGEBRAIC_RTOL)
 
 
 def test_shapes_follow_the_roll_pressure_and_the_roll_speed():
@@ -605,6 +656,10 @@ def test_boundary_parameters_are_accepted():
      'roll_speed'),
     (lambda law: law.mass_throughput(3e6, 1.4e-3, 0.1, 0.0),
      'true_density'),
+    (lambda law: law.mass_throughput(3e6, 1.4e-3, 0.1, [1500.0, -1.0]),
+     'true_density'),
+    (lambda law: law.mass_throughput(3e6, 1.4e-3, [0.1, np.nan], 1500.0),
+     'roll_speed'),
 ])
 def test_invalid_operating_values_are_refused(call, name):
     with pytest.raises(PharmaPyValueError, match=name):
