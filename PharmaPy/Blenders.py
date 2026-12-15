@@ -17,6 +17,7 @@ from PharmaPy.Errors import (PharmaPyNonImplementedError,
 from PharmaPy.Feeders import (SOLVER_METHOD, SOLVER_RTOL,
                               _attach_outlet_profile, _require_finite,
                               _resolve_solve_times)
+from PharmaPy.Phases import eps as ZERO_SENTINEL
 from PharmaPy.Results import DynamicResult
 from PharmaPy.Streams import SolidStream
 
@@ -66,6 +67,31 @@ def _rate_values(name: str, values: Union[float, Sequence[float]]
     return array
 
 
+def _present_fractions(mass_frac: np.ndarray) -> np.ndarray:
+    """Read the mass fractions of a powder with its absent species at zero.
+
+    Parameters
+    ----------
+    mass_frac : numpy.ndarray
+        Mass fractions as a phase stores them [-], species on the last
+        axis.
+
+    Returns
+    -------
+    numpy.ndarray
+        The mass fractions [-], same shape, with zero for every entry at
+        or below the zero sentinel.
+
+    Notes
+    -----
+    A phase stores an absent species at the sentinel ``PharmaPy.Phases.eps``
+    instead of zero. Fed at that fraction, the species would be carried as
+    a trace that the different rates of the species move away from the
+    sentinel, and the outlet stream would then ask for its solid density.
+    """
+    return np.where(mass_frac <= ZERO_SENTINEL, 0.0, mass_frac)
+
+
 def _species_flow_profile(stream: SolidStream, num_species: int
                           ) -> Optional[Tuple[np.ndarray, np.ndarray]]:
     """Read the species flows that an inlet carries as profiles.
@@ -82,7 +108,8 @@ def _species_flow_profile(stream: SolidStream, num_species: int
     tuple of numpy.ndarray or None
         Sample times [s], shape (num_samples,), and the mass flow of each
         species at those times [kg/s], shape (num_samples, num_species):
-        the mass flow times the mass fractions of each sample. None for a
+        the mass flow times the mass fractions of each sample, with the
+        absent species at zero (see ``_present_fractions``). None for a
         stream without ``time_upstream``, which feeds at its constant mass
         flow.
 
@@ -123,7 +150,7 @@ def _species_flow_profile(stream: SolidStream, num_species: int
             f'[-] of shape (num_samples, {num_species}), finite and not '
             'negative, at finite, strictly increasing times [s].')
 
-    return times, mass_flow[:, np.newaxis] * mass_frac
+    return times, mass_flow[:, np.newaxis] * _present_fractions(mass_frac)
 
 
 class AxialRate:
@@ -486,7 +513,8 @@ class ContinuousBlender:
         -------
         constant : numpy.ndarray
             Sum of the species feeds of the inlets without profiles [kg/s],
-            shape (num_species,).
+            shape (num_species,), with the absent species of each inlet at
+            zero (see ``_present_fractions``).
         sampled : list of tuple of numpy.ndarray
             For each inlet with profiles, its sample times [s], shape
             (num_samples,), and species flows [kg/s], shape
@@ -503,8 +531,8 @@ class ContinuousBlender:
         for stream in self._Inlets:
             profile = _species_flow_profile(stream, num_species)
             if profile is None:
-                constant += stream.mass_flow * np.asarray(stream.mass_frac,
-                                                          dtype=float)
+                constant += stream.mass_flow * _present_fractions(
+                    np.asarray(stream.mass_frac, dtype=float))
             else:
                 sampled.append(profile)
 

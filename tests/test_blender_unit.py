@@ -15,7 +15,7 @@ from PharmaPy.Blenders import AxialRate, ContinuousBlender
 from PharmaPy.Errors import (PharmaPyNonImplementedError,
                              PharmaPySpecificationError, PharmaPyTypeError,
                              PharmaPyValueError)
-from PharmaPy.Phases import SolidPhase
+from PharmaPy.Phases import SolidPhase, eps as ZERO_SENTINEL
 from PharmaPy.Streams import LiquidStream, SolidStream
 
 pytestmark = pytest.mark.unit
@@ -515,8 +515,12 @@ def test_outlet_stream_carries_the_final_flow_and_composition(path):
                                rtol=SOLVE_RTOL, atol=0.0)
     # Far from the composition of the feed that the first report carries.
     assert outlet.mass_frac[0] > 0.85
-    np.testing.assert_array_equal(outlet.mass_frac,
-                                  blender.result.mass_frac[-1])
+    np.testing.assert_array_equal(outlet.mass_frac[:2],
+                                  blender.result.mass_frac[-1, :2])
+    # The species that are not fed stay out of the blender, and the stream
+    # stores them at the zero sentinel of a phase.
+    np.testing.assert_array_equal(blender.result.mass_frac[-1, 2:], 0.0)
+    np.testing.assert_array_equal(outlet.mass_frac[2:], ZERO_SENTINEL)
 
 
 def test_jacobian_is_the_derivative_of_the_balances(path):
