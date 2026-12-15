@@ -59,8 +59,8 @@ SOLID_DENSITY_B = 864.7  # [kg/m**3]
 
 # A few double roundings in products and sums.
 ALGEBRAIC_RTOL = 1e-12  # [-]
-# The compactor solves at a relative tolerance of 1e-8. The worst miss
-# against the closed forms below was between 3e-8 and 1e-7 (12 Dec 2026).
+# The compactor solves at a relative tolerance of 1e-10. The worst miss
+# against the closed forms below was between 1e-8 and 3e-8 (15 Dec 2026).
 SOLVE_RTOL = 1e-6  # [-]
 # For states that decay to zero: a hundred times the absolute tolerance of
 # the solve, 1e-10, in the unit of the state.
@@ -572,6 +572,62 @@ def test_hopper_that_runs_empty_is_refused_and_leaves_the_unit_as_it_was(
                                                         rel=SOLVE_RTOL)
 
 
+def test_hopper_that_dips_below_empty_between_two_reports_is_refused(path):
+    """Rolls that slow down draw more than the feed only at first.
+
+    The feed is one species at ``F``. The rolls slow from a throughput of
+    ``2 F`` to ``F / 2`` through their lag ``tau``, so the ribbon flow is
+    ``F / 2 + 3 F / 2 * exp(-t / tau)``. It crosses the feed at
+    ``tau * ln(3)``, by when the hopper has lost
+    ``F * tau * (1 - ln(3) / 2)``, and the hopper gains mass afterwards.
+    """
+    ribbon_flow = _solid_volume_flow() * SOLID_DENSITY_A  # [kg/s]
+    feed_flow = 0.5 * ribbon_flow  # [kg/s]
+    lost = feed_flow * SPEED_TIME_CONSTANT * (
+        1.0 - 0.5 * np.log(3.0))  # [kg]
+    end_time = 60.0  # [s]
+
+    def slowing(charge_mass):
+        """Build the compactor with its rolls set to a quarter speed.
+
+        Parameters
+        ----------
+        charge_mass : float
+            Mass of the charge of A [kg].
+
+        Returns
+        -------
+        RollerCompactor
+            Compactor at the nominal roll speed with the new setpoint.
+        """
+        compactor = _compactor()
+        compactor.Phases = SolidPhase(path, mass=charge_mass,
+                                      mass_frac=_powder_fractions(1.0))
+        compactor.Inlet = _feed(path, mass_flow=feed_flow, api_fraction=1.0)
+        compactor.roll_speed_setpoint = 0.25 * ROLL_SPEED
+
+        return compactor
+
+    short = slowing(0.9 * lost)
+    with pytest.raises(PharmaPyValueError, match='runs empty') as error:
+        short.solve_unit(time_grid=[0.0, end_time])
+    reported = float(re.search(r'runs empty at ([0-9.e+-]+) s',
+                               str(error.value)).group(1))  # [s]
+    assert 0.0 < reported < SPEED_TIME_CONSTANT * np.log(3.0)
+    assert short.elapsed_time == 0.0
+
+    # A charge that covers the loss passes, and ends above where it began.
+    bridging = slowing(1.1 * lost)
+    bridging.solve_unit(time_grid=[0.0, end_time])
+    drawn = (0.25 * ribbon_flow * end_time
+             + 0.75 * ribbon_flow * SPEED_TIME_CONSTANT
+             * (1.0 - np.exp(-end_time / SPEED_TIME_CONSTANT)))  # [kg]
+    expected = 1.1 * lost + feed_flow * end_time - drawn  # [kg]
+    assert expected > 1.1 * lost
+    assert bridging.hopper_mass[0] == pytest.approx(expected,
+                                                    rel=SOLVE_RTOL)
+
+
 def test_empty_hopper_needs_a_feed_of_at_least_the_throughput(path):
     slow = _compactor()
     slow.Inlet = _feed(path, mass_flow=2.0 / SECONDS_PER_HOUR)
@@ -596,29 +652,83 @@ def test_empty_hopper_needs_a_feed_of_at_least_the_throughput(path):
         0.25, rel=SOLVE_RTOL)
 
 
-def test_rolls_that_draw_exactly_the_feed_pass_it_through(path):
+@pytest.mark.parametrize('api_fraction', [1.0, 0.5, FEED_API_FRACTION])
+def test_rolls_that_draw_exactly_the_feed_pass_it_through(path,
+                                                          api_fraction):
     """An empty hopper stays empty and is not reported as run empty.
 
-    The feed is one species at the throughput that the law gives for it,
-    so the hopper balance is zero to the last digit.
+    The feed arrives at the throughput that the law gives for it, so the
+    hopper holds only the rounding of the mass fed less the ribbon drawn,
+    of either sign and different in each species. That counts as empty: the
+    ribbon takes the composition of the feed, not the ratio of those
+    roundings.
     """
-    feed = SolidStream(path, mass_frac=_powder_fractions(1.0))
-    density = feed.getDensity(
-        mass_frac=np.array(_powder_fractions(1.0)))  # [kg/m**3]
-    assert density == pytest.approx(SOLID_DENSITY_A, rel=ALGEBRAIC_RTOL)
+    fractions = _powder_fractions(api_fraction)  # [-]
+    feed = SolidStream(path, mass_frac=fractions)
+    density = feed.getDensity(mass_frac=np.array(fractions))  # [kg/m**3]
+    assert density == pytest.approx(_true_density(api_fraction),
+                                    rel=ALGEBRAIC_RTOL)
     throughput = _law().mass_throughput(ROLL_PRESSURE, ROLL_GAP, ROLL_SPEED,
                                         density)  # [kg/s]
     compactor = _compactor()
-    compactor.Inlet = _feed(path, mass_flow=throughput, api_fraction=1.0)
+    compactor.Inlet = _feed(path, mass_flow=throughput,
+                            api_fraction=api_fraction)
+    # Enough reports to meet roundings of both signs.
+    times = np.linspace(0.0, 400.0, 41)  # [s]
 
-    compactor.solve_unit(time_grid=[0.0, 50.0, 400.0])
+    compactor.solve_unit(time_grid=times)
 
     result = compactor.result
-    np.testing.assert_array_equal(result.hopper_mass, 0.0)
-    np.testing.assert_array_equal(result.mass_flow, throughput)
-    np.testing.assert_array_equal(result.mass_frac,
-                                  np.tile(_powder_fractions(1.0), (3, 1)))
-    assert compactor.Outlet.mass_flow == throughput > 0
+    fed_mass = throughput * times[-1]  # [kg]
+    np.testing.assert_allclose(result.hopper_mass, 0.0, rtol=0.0,
+                               atol=ALGEBRAIC_RTOL * fed_mass)
+    np.testing.assert_allclose(result.mass_flow, throughput,
+                               rtol=ALGEBRAIC_RTOL)
+    np.testing.assert_allclose(result.mass_frac, np.tile(fractions, (41, 1)),
+                               rtol=ALGEBRAIC_RTOL, atol=0.0)
+    assert compactor.Outlet.mass_flow == pytest.approx(
+        throughput, rel=ALGEBRAIC_RTOL)
+    assert throughput > 0
+
+    # The rounding left in the hopper is not powder: without a feed there
+    # is nothing to compact.
+    compactor.Inlet = _feed(path, mass_flow=0.0, api_fraction=api_fraction)
+    with pytest.raises(PharmaPySpecificationError,
+                       match='nothing to compact'):
+        compactor.solve_unit(runtime=10.0)
+    assert compactor.elapsed_time == times[-1]
+
+
+def test_charge_within_the_absolute_tolerance_counts_as_empty(path):
+    """A picogram of A in the hopper, fed B at the throughput of B.
+
+    The solve cannot tell such a content from zero, so it does not set the
+    composition of the ribbon: the rolls draw the feed, at the throughput
+    of the feed. Taken as the hopper content, the denser A would raise the
+    throughput above the feed.
+    """
+    trace_mass = 1.0e-12  # [kg], a hundredth of the absolute tolerance
+    throughput = _solid_volume_flow() * SOLID_DENSITY_B  # [kg/s]
+    compactor = _compactor()
+    compactor.Phases = SolidPhase(path, mass=trace_mass,
+                                  mass_frac=_powder_fractions(1.0))
+    compactor.Inlet = _feed(path, mass_flow=throughput, api_fraction=0.0)
+    times = np.linspace(0.0, 100.0, 11)  # [s]
+
+    compactor.solve_unit(time_grid=times)
+
+    result = compactor.result
+    np.testing.assert_allclose(result.mass_frac,
+                               np.tile(_powder_fractions(0.0), (11, 1)),
+                               rtol=ALGEBRAIC_RTOL, atol=0.0)
+    np.testing.assert_allclose(result.mass_flow, throughput,
+                               rtol=ALGEBRAIC_RTOL)
+    # The trace stays where it is.
+    np.testing.assert_allclose(result.hopper_mass[:, 0], trace_mass,
+                               rtol=ALGEBRAIC_RTOL)
+    np.testing.assert_allclose(
+        result.hopper_mass[:, 1], 0.0, rtol=0.0,
+        atol=ALGEBRAIC_RTOL * throughput * times[-1])
 
 
 def test_roll_pressure_beyond_the_compaction_range_is_refused(path):
@@ -706,7 +816,7 @@ def test_setpoints_and_gap_are_checked_when_reassigned(path):
     assert compactor.roll_pressure == ROLL_PRESSURE
 
 
-def test_inlet_must_be_one_solid_stream_without_profiles(path):
+def test_inlet_must_be_one_solid_stream(path):
     compactor = _compactor()
     powder = SolidPhase(path, mass=1.0, mass_frac=_powder_fractions(0.1))
     liquid = LiquidStream(path, mass_flow=1e-3,
@@ -716,6 +826,7 @@ def test_inlet_must_be_one_solid_stream_without_profiles(path):
         path, mass_frac=_powder_fractions(1.0),
         distrib=np.exp(-(sizes - 100.0) ** 2 / 800.0),  # [#/um/s]
         x_distrib=sizes, kv=0.5)
+    # A stream with sample times and no profiles to read at them.
     sampled = _feed(path)
     sampled.time_upstream = np.array([0.0, 10.0])  # [s]
 
@@ -728,7 +839,7 @@ def test_inlet_must_be_one_solid_stream_without_profiles(path):
     with pytest.raises(PharmaPyNonImplementedError,
                        match='size distribution'):
         compactor.Inlet = sized
-    with pytest.raises(PharmaPyNonImplementedError, match='time_upstream'):
+    with pytest.raises(PharmaPyValueError, match='y_inlet'):
         compactor.Inlet = sampled
     negative = _feed(path)
     negative.mass_flow = -1e-3
