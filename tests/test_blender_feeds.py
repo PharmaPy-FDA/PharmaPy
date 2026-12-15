@@ -11,6 +11,8 @@ for the API and the excipient. Runs on SciPy, without Assimulo; the module
 takes about 3 s.
 """
 
+import json
+
 import numpy as np
 import pytest
 from scipy.linalg import expm
@@ -20,6 +22,7 @@ from PharmaPy.Errors import PharmaPySpecificationError, PharmaPyValueError
 from PharmaPy.Feeders import FeedFactor, LossInWeightFeeder
 from PharmaPy.Phases import SolidPhase
 from PharmaPy.Streams import SolidStream
+from PharmaPy.ThermoModule import MissingPropertyError
 
 pytestmark = pytest.mark.unit
 
@@ -684,3 +687,57 @@ def test_empty_blender_with_a_profile_without_flow_has_nothing_to_blend(
                      0.9 * flow, [0.0, 65.0])), axis=-1)  # [kg]
     _assert_masses(states, expected)
     assert blender.result.holdup[-1].sum() > 0
+
+
+def test_species_without_a_solid_density_stays_absent(path, tmp_path):
+    """A solvent of the database that the powders do not hold.
+
+    A phase stores an absent species at a sentinel fraction instead of
+    zero. Fed at that fraction, the solvent would be carried as a trace,
+    and the outlet stream would ask for its solid density.
+    """
+    with open(path) as database:
+        compounds = json.load(database)
+    del compounds['solvent']['rho_solid']
+    dry_path = str(tmp_path / 'compounds_without_solvent_density.json')
+    with open(dry_path, 'w') as database:
+        json.dump(compounds, database)
+    # At 5 s the outlet is far from the composition of the feed, so that a
+    # trace of the solvent would not stay at the sentinel.
+    early_time = 5.0  # [s]
+
+    api_feeder = _feeder(dry_path, API_FLOW, API_CHARGE,
+                         [1.0, 0.0, 0.0, 0.0, 0.0])
+    excipient_feeder = _feeder(dry_path, EXCIPIENT_FLOW, API_CHARGE,
+                               [0.0, 1.0, 0.0, 0.0, 0.0])
+    for feeder in (api_feeder, excipient_feeder):
+        feeder.solve_unit(runtime=early_time)
+    sentinel = api_feeder.Outlet.y_inlet['mass_frac'][0, 4]  # [-]
+    assert 0.0 < sentinel < 1e-12
+    constant = [
+        SolidStream(dry_path, mass_flow=API_FLOW,
+                    mass_frac=[1.0, 0.0, 0.0, 0.0, 0.0]),
+        SolidStream(dry_path, mass_flow=EXCIPIENT_FLOW,
+                    mass_frac=[0.0, 1.0, 0.0, 0.0, 0.0])]
+
+    for inlets in (constant, [api_feeder.Outlet, excipient_feeder.Outlet]):
+        blender = _blender()
+        blender.Inlets = inlets
+        blender.solve_unit(runtime=early_time)
+        np.testing.assert_array_equal(
+            blender.result.compartment_mass[:, :, 2:], 0.0)
+        np.testing.assert_array_equal(blender.result.mass_frac[:, 2:], 0.0)
+        assert blender.result.mass_frac[-1, 0] > 0.85
+        assert blender.Outlet.mass_flow > 0
+        np.testing.assert_array_equal(blender.Outlet.mass_frac[2:],
+                                      sentinel)
+
+    # The database does lack that density: a feed that holds the solvent
+    # is stopped by the property package.
+    blender = _blender()
+    blender.Inlets = [
+        constant[0],
+        SolidStream(dry_path, mass_flow=EXCIPIENT_FLOW,
+                    mass_frac=[0.0, 0.999, 0.0, 0.0, 0.001])]
+    with pytest.raises(MissingPropertyError, match='rho_solid'):
+        blender.solve_unit(runtime=early_time)
