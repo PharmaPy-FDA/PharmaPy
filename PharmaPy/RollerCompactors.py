@@ -13,14 +13,14 @@ import numpy as np
 from scipy.integrate import quad, solve_ivp
 from scipy.optimize import OptimizeResult, brentq
 
-from PharmaPy.Blenders import _species_flow_profile
+from PharmaPy.Blenders import _present_fractions, _species_flow_profile
 from PharmaPy.Errors import (PharmaPyNonImplementedError,
                              PharmaPySpecificationError, PharmaPyTypeError,
                              PharmaPyValueError)
 from PharmaPy.Feeders import (SOLVER_ATOL, SOLVER_METHOD,
                               _attach_outlet_profile, _require_finite,
                               _resolve_solve_times)
-from PharmaPy.Phases import SolidPhase, eps as ZERO_SENTINEL
+from PharmaPy.Phases import SolidPhase
 from PharmaPy.Results import DynamicResult
 from PharmaPy.Streams import SolidStream
 
@@ -80,27 +80,6 @@ def _require_values(name: str, values: Union[float, np.ndarray],
             f"'{name}' must be finite and {bound}; got {values!r}.")
 
     return array
-
-
-def _present_fractions(powder: SolidPhase) -> np.ndarray:
-    """Read the mass fractions of a powder with absent species as zeros.
-
-    Parameters
-    ----------
-    powder : SolidPhase
-        A solid phase or stream.
-
-    Returns
-    -------
-    numpy.ndarray
-        Mass fractions [-], shape (num_species,). A phase stores an absent
-        species at the zero sentinel of ``PharmaPy.Phases``, machine
-        epsilon; it is returned as zero, so that the species stays absent
-        when two powders mix and needs no solid density.
-    """
-    mass_frac = np.asarray(powder.mass_frac, dtype=float)  # [-]
-
-    return np.where(mass_frac <= ZERO_SENTINEL, 0.0, mass_frac)
 
 
 class _FeedHistory:
@@ -938,7 +917,8 @@ class RollerCompactor:
 
         self._Phases = phases
         self.name_species = list(charge.name_species)
-        self.hopper_mass = mass * _present_fractions(charge)  # [kg]
+        self.hopper_mass = mass * _present_fractions(
+            np.asarray(charge.mass_frac, dtype=float))  # [kg]
         self.nomenclature()
 
     def nomenclature(self) -> None:
@@ -988,15 +968,16 @@ class RollerCompactor:
 
         Notes
         -----
-        A species at the zero sentinel of ``PharmaPy.Phases`` in a sample
-        is read as absent, as ``_present_fractions`` does for a constant
-        feed.
+        A species that the inlet stores at the zero sentinel of
+        ``PharmaPy.Phases`` is absent and feeds nothing, so that it needs
+        no solid density: see ``PharmaPy.Blenders._present_fractions``,
+        which ``_species_flow_profile`` applies to every sample.
         """
         start_time = self.elapsed_time  # [s]
         profile = _species_flow_profile(self._Inlet, len(self.name_species))
         if profile is None:
             feed = self._Inlet.mass_flow * _present_fractions(
-                self._Inlet)  # [kg/s]
+                np.asarray(self._Inlet.mass_frac, dtype=float))  # [kg/s]
             return _FeedHistory(np.array([start_time]), feed[np.newaxis],
                                 start_time)
 
@@ -1008,11 +989,6 @@ class RollerCompactor:
                 f'({start_time:g} s), so its feed until then is unknown. '
                 'Solve the roller compactor on the time axis of the unit '
                 'that feeds it.')
-
-        sampled_frac = np.asarray(self._Inlet.y_inlet['mass_frac'],
-                                  dtype=float)  # [-]
-        species_flow = np.where(sampled_frac <= ZERO_SENTINEL, 0.0,
-                                species_flow)
 
         return _FeedHistory(sample_times, species_flow, start_time)
 
