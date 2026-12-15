@@ -44,3 +44,11 @@ Blenders
    :members:
    :undoc-members:
    :show-inheritance:
+
+Roller Compactors
+=================
+
+.. automodule:: PharmaPy.RollerCompactors
+   :members:
+   :undoc-members:
+   :show-inheritance:
