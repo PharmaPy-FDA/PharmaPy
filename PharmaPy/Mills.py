@@ -2,15 +2,60 @@
 
 A mill turns the ribbon of a roller compactor into granules. Their size
 distribution has a fines mode and a coarse mode and is described by volume
-with a two-mode Weibull distribution.
+with a two-mode Weibull distribution, whose five parameters a regression on
+milling runs gives from the mill settings and the ribbon solid fraction.
 """
 
-from typing import Tuple, Union
+import csv
+from collections import namedtuple
+from importlib.resources import files
+from os import PathLike
+from pathlib import Path
+from typing import Optional, Tuple, Union
 
 import numpy as np
 
-from PharmaPy.Errors import PharmaPyValueError
+from PharmaPy.Errors import PharmaPyNonImplementedError, PharmaPyValueError
 from PharmaPy.RollerCompactors import _require_values
+
+METRE_PER_MICROMETRE = 1.0e-6  # [m/um], exact
+METRE_PER_MILLIMETRE = 1.0e-3  # [m/mm], exact
+SECONDS_PER_MINUTE = 60.0  # [s/min], exact
+
+# Inputs of a granule size model, in the order of its arrays, and their
+# units.
+INPUT_NAMES = ('upper_screen', 'lower_screen', 'mill_speed',
+               'rotor_screen_gap', 'ribbon_solid_fraction')
+INPUT_UNITS = ('m', 'm', 'rev/s', 'm', '-')
+NUM_INPUTS = len(INPUT_NAMES)
+# Parameters of the two-mode Weibull distribution, in the order of the
+# arrays of a granule size model: [-], [m], [m], [-], [-].
+PARAMETER_NAMES = ('fines_fraction', 'fines_size', 'coarse_size',
+                   'fines_shape', 'coarse_shape')
+# Numeric columns of a table of milling runs, inputs then parameters, each
+# with the exact factor that brings it to the SI unit used here.
+_RUN_COLUMNS = (
+    ('upper_screen_um', METRE_PER_MICROMETRE),
+    ('lower_screen_um', METRE_PER_MICROMETRE),
+    ('mill_speed_rpm', 1 / SECONDS_PER_MINUTE),
+    ('rotor_screen_gap_mm', METRE_PER_MILLIMETRE),
+    ('ribbon_solid_fraction', 1.0),
+    ('fines_fraction', 1.0),
+    ('fines_size_um', METRE_PER_MICROMETRE),
+    ('coarse_size_um', METRE_PER_MICROMETRE),
+    ('fines_shape', 1.0),
+    ('coarse_shape', 1.0),
+)
+# Table 5 of Huang et al. (2024, Comput. Chem. Eng. 183:108586), inside the
+# PharmaPy package.
+PUBLISHED_RUNS = 'data/ribbon_milling_huang_2024.csv'
+# [-], relative allowance at the two ends of the range of an input. Design
+# choice: it admits a setting that equals an end of the range up to the
+# rounding of a unit conversion, which is a few times 1e-16, and is far
+# below the three or four digits to which mill settings are known.
+RANGE_RTOL = 1e-12
+
+MillingRuns = namedtuple('MillingRuns', 'names roles inputs parameters')
 
 # [-], relative width of the bracket at which the search for a percentile
 # stops. Design choice: four times the relative spacing of doubles, which is
@@ -48,8 +93,8 @@ class BimodalWeibull:
     with ``a1`` the volume fraction of the fines mode, ``p1`` and ``p2`` the
     size parameters of the fines and the coarse mode and ``m1`` and ``m2``
     their shape parameters. This is Eq. 12 of Huang et al. (2024, Comput.
-    Chem. Eng. 183:108586) and Eq. D.1 of Shahab et al. (2026, Comput.
-    Chem. Eng. 209:109593).
+    Chem. Eng. 183:108586); the mill model of Shahab et al. (2026, Comput.
+    Chem. Eng. 209:109593, Appendix D) gives the same five parameters.
 
     Parameters
     ----------
@@ -334,3 +379,416 @@ class BimodalWeibull:
             upper = np.where(below_target, upper, middle)
 
         return (0.5 * (lower + upper))[()]
+
+
+def read_milling_runs(path: Optional[Union[str, PathLike]] = None
+                      ) -> MillingRuns:
+    """Read a table of milling runs and their fitted size distributions.
+
+    Parameters
+    ----------
+    path : str or os.PathLike, optional
+        Comma-separated file with a header and one row per run. Its columns
+        are ``run`` (name), ``role`` (for example ``training`` or ``test``),
+        ``upper_screen_um`` and ``lower_screen_um`` [um],
+        ``mill_speed_rpm`` [rev/min], ``rotor_screen_gap_mm`` [mm],
+        ``ribbon_solid_fraction`` [-], and the Weibull parameters
+        ``fines_fraction`` [-], ``fines_size_um`` and ``coarse_size_um``
+        [um], ``fines_shape`` and ``coarse_shape`` [-]. Default: the 29
+        runs of Table 5 of Huang et al. (2024, Comput. Chem. Eng.
+        183:108586), which ships with PharmaPy.
+
+    Returns
+    -------
+    MillingRuns
+        ``names`` and ``roles`` as tuples of str, ``inputs`` with shape
+        (num_runs, 5) in the order and SI units of ``INPUT_NAMES`` and
+        ``INPUT_UNITS``, and ``parameters`` with shape (num_runs, 5) in the
+        order of ``PARAMETER_NAMES``, with the size parameters in m.
+
+    Raises
+    ------
+    PharmaPyValueError
+        If the table has no runs, lacks a column, or holds an entry that
+        is not a finite number.
+
+    Notes
+    -----
+    The runs of Huang et al. (2024) were made with a blend of 10 %
+    acetaminophen in microcrystalline cellulose on an Alexanderwerk WP120
+    roller compactor with a two-stage mill. Their ribbon solid fraction is
+    the prediction of the compaction model of that paper, not a
+    measurement, and their Weibull parameters are fits to granule sizes
+    from image analysis. Six of the runs are marked ``test``, as in the
+    paper.
+    """
+    source = (files('PharmaPy').joinpath(PUBLISHED_RUNS) if path is None
+              else Path(path))
+    with source.open('r', encoding='utf-8') as table:
+        rows = list(csv.DictReader(table))
+
+    if not rows:
+        raise PharmaPyValueError(f"The table '{source}' holds no runs.")
+
+    numeric = [column for column, _ in _RUN_COLUMNS]
+    missing = [column for column in ['run', 'role'] + numeric
+               if column not in rows[0]]
+    if missing:
+        raise PharmaPyValueError(
+            f"The table '{source}' lacks the columns {missing}.")
+
+    values = np.empty((len(rows), len(numeric)))  # units of the table
+    for row_index, row in enumerate(rows):
+        for column_index, column in enumerate(numeric):
+            try:
+                values[row_index, column_index] = float(row[column])
+            except (TypeError, ValueError):
+                values[row_index, column_index] = np.nan
+
+    if not np.all(np.isfinite(values)):
+        row_index, column_index = _first_index(~np.isfinite(values))
+        raise PharmaPyValueError(
+            f"Run '{rows[row_index]['run']}' of the table '{source}' has "
+            f"no finite number under '{numeric[column_index]}'; got "
+            f'{rows[row_index][numeric[column_index]]!r}.')
+
+    # [m], [m], [rev/s], [m], [-], then [-], [m], [m], [-], [-]
+    in_si = values * np.array([factor for _, factor in _RUN_COLUMNS])
+
+    return MillingRuns(
+        names=tuple(row['run'].strip() for row in rows),
+        roles=tuple(row['role'].strip() for row in rows),
+        inputs=in_si[:, :NUM_INPUTS], parameters=in_si[:, NUM_INPUTS:])
+
+
+def _finite_array(name: str, values: np.ndarray,
+                  shape: Optional[Tuple[int, ...]] = None,
+                  num_columns: Optional[int] = None) -> np.ndarray:
+    """Return an array after checking that it is finite and its shape.
+
+    Parameters
+    ----------
+    name : str
+        Name of the array used in the error message.
+    values : numpy.ndarray
+        The array, in its own units.
+    shape : tuple of int, optional
+        Shape the array must have.
+    num_columns : int, optional
+        Number of columns that a two-dimensional array with any number
+        of rows must have, instead of ``shape``.
+
+    Returns
+    -------
+    numpy.ndarray
+        A float copy of the array.
+
+    Raises
+    ------
+    PharmaPyValueError
+        If the array is not numeric, is not finite or has another
+        shape.
+    """
+    try:
+        array = np.array(values, dtype=float)
+    except (TypeError, ValueError):
+        raise PharmaPyValueError(
+            f"'{name}' must hold numbers; got {values!r}.") from None
+
+    if shape is not None:
+        fits = array.shape == shape
+        wanted = str(shape)
+    else:
+        fits = array.ndim == 2 and array.shape[1] == num_columns
+        wanted = f'(rows, {num_columns})'
+
+    if not fits:
+        raise PharmaPyValueError(
+            f"'{name}' must have the shape {wanted}; got the shape "
+            f'{array.shape}.')
+
+    if not np.all(np.isfinite(array)):
+        raise PharmaPyValueError(f"'{name}' must be finite.")
+
+    return array
+
+
+class _GranuleSizeModel:
+    """Granule size distribution as a function of the mill settings.
+
+    A subclass maps the upper and lower screen sizes, the mill speed, the
+    rotor-screen gap and the solid fraction of the ribbon to the five
+    parameters of a two-mode Weibull distribution. The map is regressed on
+    milling runs and is used only inside the ranges those runs cover.
+
+    Parameters
+    ----------
+    input_ranges : numpy.ndarray
+        Smallest (first row) and largest (second row) value of each input
+        in the runs behind the model, shape (2, 5), in the order and units
+        of ``INPUT_NAMES`` and ``INPUT_UNITS``.
+
+    Raises
+    ------
+    PharmaPyValueError
+        If the ranges do not have that shape, are not finite, are negative
+        or have a smallest value above the largest.
+    """
+
+    def __init__(self, input_ranges: np.ndarray) -> None:
+        """Check and store the ranges; see the class docstring."""
+        ranges = _require_values('input_ranges', input_ranges)
+        if ranges.shape != (2, NUM_INPUTS):
+            raise PharmaPyValueError(
+                f"'input_ranges' must have the shape (2, {NUM_INPUTS}): "
+                'the smallest and the largest value of each input; got '
+                f'the shape {ranges.shape}.')
+
+        if np.any(ranges[0] > ranges[1]):
+            column, = _first_index(ranges[0] > ranges[1])
+            raise PharmaPyValueError(
+                f"'input_ranges' has a smallest value above the largest "
+                f"for '{INPUT_NAMES[column]}': {ranges[0, column]:g} "
+                f'against {ranges[1, column]:g}.')
+
+        # [m], [m], [rev/s], [m], [-]
+        self.input_ranges = ranges.copy()
+
+    def _parameters(self, inputs: np.ndarray) -> np.ndarray:
+        """Evaluate the Weibull parameters at points inside the ranges.
+
+        Parameters
+        ----------
+        inputs : numpy.ndarray
+            Inputs in the order and units of ``INPUT_NAMES`` and
+            ``INPUT_UNITS``, shape (num_points, 5).
+
+        Returns
+        -------
+        numpy.ndarray
+            Weibull parameters in the order of ``PARAMETER_NAMES``, with
+            the size parameters in m, shape (num_points, 5).
+
+        Raises
+        ------
+        PharmaPyNonImplementedError
+            Always: a subclass supplies the map.
+        """
+        raise PharmaPyNonImplementedError(
+            f'{type(self).__name__} does not define the map from the mill '
+            'settings to the Weibull parameters.')
+
+    def distribution(self, upper_screen: Union[float, np.ndarray],
+                     lower_screen: Union[float, np.ndarray],
+                     mill_speed: Union[float, np.ndarray],
+                     rotor_screen_gap: Union[float, np.ndarray],
+                     ribbon_solid_fraction: Union[float, np.ndarray]
+                     ) -> BimodalWeibull:
+        """Give the size distribution of the granules at mill settings.
+
+        Parameters
+        ----------
+        upper_screen : float or numpy.ndarray
+            Opening of the upper screen of the mill [m].
+        lower_screen : float or numpy.ndarray
+            Opening of the lower screen of the mill [m].
+        mill_speed : float or numpy.ndarray
+            Rotation speed of the mill rotors [rev/s].
+        rotor_screen_gap : float or numpy.ndarray
+            Distance between a rotor and its screen [m].
+        ribbon_solid_fraction : float or numpy.ndarray
+            Solid fraction of the ribbon that enters the mill [-].
+
+        Returns
+        -------
+        BimodalWeibull
+            One distribution for scalars. Arrays broadcast against each
+            other and give one distribution per entry, with their common
+            shape.
+
+        Raises
+        ------
+        PharmaPyValueError
+            If an input is not finite, is negative or lies outside the
+            range of the runs behind the model, if the inputs cannot be
+            broadcast to one shape, or if the model gives Weibull
+            parameters outside their own ranges.
+        """
+        given = (upper_screen, lower_screen, mill_speed, rotor_screen_gap,
+                 ribbon_solid_fraction)
+        checked = [_require_values(name, values)
+                   for name, values in zip(INPUT_NAMES, given)]
+        try:
+            broadcast = np.broadcast_arrays(*checked)
+        except ValueError:
+            shapes = ', '.join(str(values.shape) for values in checked)
+            raise PharmaPyValueError(
+                'The five inputs of a size model must be scalars or arrays '
+                f'of one shape; got the shapes {shapes}.') from None
+
+        shape = broadcast[0].shape
+        # [m], [m], [rev/s], [m], [-]
+        inputs = np.stack([values.ravel() for values in broadcast], axis=1)
+        low, high = self.input_ranges
+        outside = ((inputs < low * (1 - RANGE_RTOL))
+                   | (inputs > high * (1 + RANGE_RTOL)))
+        if np.any(outside):
+            row, column = _first_index(outside)
+            unit = INPUT_UNITS[column]
+            raise PharmaPyValueError(
+                f"'{INPUT_NAMES[column]}' is {inputs[row, column]:g} "
+                f'[{unit}], outside the range {low[column]:g} to '
+                f'{high[column]:g} [{unit}] of the milling runs behind '
+                'this size model. The model is a regression and is not '
+                'used outside them.')
+
+        parameters = self._parameters(inputs)  # [-], [m], [m], [-], [-]
+        try:
+            return BimodalWeibull(*(
+                parameters[:, column].reshape(shape)
+                for column in range(parameters.shape[1])))
+        except PharmaPyValueError as error:
+            raise PharmaPyValueError(
+                'The size model gives Weibull parameters outside their '
+                f'ranges at these mill settings: {error}') from error
+
+
+class LinearGranuleSize(_GranuleSizeModel):
+    """Linear regression of the Weibull parameters on the mill settings.
+
+    Each of the five Weibull parameters ``y_i`` is a linear function of the
+    five inputs ``u_j``::
+
+        y_i = intercepts[i] + sum over j of coefficients[i, j] * u_j
+
+    with the inputs in the order of ``INPUT_NAMES`` and the parameters in
+    that of ``PARAMETER_NAMES``. This is the multiple linear regression
+    that Huang et al. (2024, Comput. Chem. Eng. 183:108586, section 5.2)
+    compare with their neural network. That paper does not print its
+    coefficients; ``fit`` on the 23 training runs of its Table 5 gives the
+    errors that its Fig. 8 reports for the regression.
+
+    Parameters
+    ----------
+    coefficients : numpy.ndarray
+        Change of each Weibull parameter per unit of each input, shape
+        (5, 5): one row per parameter and one column per input, in the
+        unit of the parameter ([-] or [m]) over that of the input
+        (``INPUT_UNITS``).
+    intercepts : numpy.ndarray
+        Value of each Weibull parameter at inputs of zero, shape (5,),
+        [-], [m], [m], [-], [-].
+    input_ranges : numpy.ndarray
+        Smallest and largest value of each input in the runs behind the
+        regression, shape (2, 5), in the units of ``INPUT_UNITS``.
+
+    Raises
+    ------
+    PharmaPyValueError
+        If an array does not have its shape or is not finite, or the
+        ranges are refused by the base class.
+
+    Notes
+    -----
+    The regression is empirical. It holds for the powder, the compactor
+    and the mill of its runs, inside the ranges they cover; a range of
+    each input alone does not show which combinations of inputs the runs
+    hold.
+    """
+
+    def __init__(self, coefficients: np.ndarray, intercepts: np.ndarray,
+                 input_ranges: np.ndarray) -> None:
+        """Check and store the regression; see the class docstring."""
+        super().__init__(input_ranges)
+        num_parameters = len(PARAMETER_NAMES)
+        # [-] or [m] over [m], [m], [rev/s], [m], [-]
+        self.coefficients = _finite_array(
+            'coefficients', coefficients, (num_parameters, NUM_INPUTS))
+        # [-], [m], [m], [-], [-]
+        self.intercepts = _finite_array(
+            'intercepts', intercepts, (num_parameters,))
+
+    @classmethod
+    def fit(cls, inputs: np.ndarray, parameters: np.ndarray
+            ) -> 'LinearGranuleSize':
+        """Regress the Weibull parameters of milling runs on their inputs.
+
+        Parameters
+        ----------
+        inputs : numpy.ndarray
+            Inputs of the runs in the order and units of ``INPUT_NAMES``
+            and ``INPUT_UNITS``, shape (num_runs, 5).
+        parameters : numpy.ndarray
+            Weibull parameters fitted to the granules of the runs, in the
+            order of ``PARAMETER_NAMES`` with the size parameters in m,
+            shape (num_runs, 5).
+
+        Returns
+        -------
+        LinearGranuleSize
+            The ordinary least-squares regression, with the smallest and
+            the largest value of each input among the runs as its ranges.
+
+        Raises
+        ------
+        PharmaPyValueError
+            If an array does not have its shape or is not finite, if the
+            two hold different numbers of runs, if an input has the same
+            value in all runs, or if the runs do not vary the inputs
+            independently of each other, which takes at least six runs.
+
+        Notes
+        -----
+        Each input is first scaled to run from 0 to 1 over the runs, so
+        that screen sizes in m and speeds in rev/s weigh alike in the
+        test of independence; the coefficients returned are those of the
+        unscaled inputs.
+        """
+        runs = _finite_array('inputs', inputs,
+                                 num_columns=NUM_INPUTS)
+        fitted = _finite_array('parameters', parameters,
+                                   num_columns=len(PARAMETER_NAMES))
+        if len(runs) != len(fitted):
+            raise PharmaPyValueError(
+                f"'inputs' holds {len(runs)} runs and 'parameters' "
+                f'{len(fitted)}.')
+
+        low = runs.min(axis=0)  # [m], [m], [rev/s], [m], [-]
+        high = runs.max(axis=0)  # [m], [m], [rev/s], [m], [-]
+        span = high - low  # [m], [m], [rev/s], [m], [-]
+        if np.any(span == 0):
+            column, = _first_index(span == 0)
+            raise PharmaPyValueError(
+                f"'{INPUT_NAMES[column]}' has the same value in all runs, "
+                'so the runs do not show its effect.')
+
+        design = np.column_stack(
+            [np.ones(len(runs)), (runs - low) / span])  # [-]
+        solution, _, rank, _ = np.linalg.lstsq(design, fitted, rcond=None)
+        if rank < design.shape[1]:
+            raise PharmaPyValueError(
+                f'The {len(runs)} runs do not vary the {NUM_INPUTS} inputs '
+                'independently of each other, so their effects cannot be '
+                f'told apart; this takes at least {design.shape[1]} runs.')
+
+        coefficients = solution[1:].T / span
+        intercepts = solution[0] - coefficients @ low
+
+        return cls(coefficients, intercepts, np.array([low, high]))
+
+    def _parameters(self, inputs: np.ndarray) -> np.ndarray:
+        """Evaluate the regression; see the base class.
+
+        Parameters
+        ----------
+        inputs : numpy.ndarray
+            Inputs in the order and units of ``INPUT_NAMES`` and
+            ``INPUT_UNITS``, shape (num_points, 5).
+
+        Returns
+        -------
+        numpy.ndarray
+            Weibull parameters, [-], [m], [m], [-], [-], shape
+            (num_points, 5).
+        """
+        return inputs @ self.coefficients.T + self.intercepts
