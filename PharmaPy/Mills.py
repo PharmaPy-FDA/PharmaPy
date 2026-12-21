@@ -3,7 +3,8 @@
 A mill turns the ribbon of a roller compactor into granules. Their size
 distribution has a fines mode and a coarse mode and is described by volume
 with a two-mode Weibull distribution, whose five parameters a regression on
-milling runs gives from the mill settings and the ribbon solid fraction.
+milling runs or a neural network gives from the mill settings and the
+ribbon solid fraction.
 """
 
 import csv
@@ -54,6 +55,17 @@ PUBLISHED_RUNS = 'data/ribbon_milling_huang_2024.csv'
 # rounding of a unit conversion, which is a few times 1e-16, and is far
 # below the three or four digits to which mill settings are known.
 RANGE_RTOL = 1e-12
+# [-], scaled values of the smallest and the largest training value of each
+# input and output of the network: Eq. 13 of Huang et al. (2024).
+SCALED_RANGE = (0.1, 0.9)
+# Files of a trained network in the layout of the mill model of Shahab et
+# al. (2026, Comput. Chem. Eng. 209:109593), by constructor argument.
+NETWORK_FILES = {'hidden_weights': 'L1.csv',
+                 'hidden_biases': 'L1_const.csv',
+                 'output_weights': 'L2.csv',
+                 'output_biases': 'L2_const.csv',
+                 'input_ranges': 'U_max_min.csv',
+                 'parameter_ranges': 'Y_max_min.csv'}
 
 MillingRuns = namedtuple('MillingRuns', 'names roles inputs parameters')
 
@@ -792,3 +804,220 @@ class LinearGranuleSize(_GranuleSizeModel):
             (num_points, 5).
         """
         return inputs @ self.coefficients.T + self.intercepts
+
+
+class NetworkGranuleSize(_GranuleSizeModel):
+    """Neural network with one hidden layer for the Weibull parameters.
+
+    The five inputs ``u`` and the five Weibull parameters ``y`` are scaled
+    linearly so that the smallest and the largest value of each in the
+    training runs become ``scaled_range``, and a hidden layer with a
+    hyperbolic tangent links the scaled values::
+
+        u_s = low + (high - low) * (u - u_min) / (u_max - u_min)
+        y_s = output_weights @ tanh(hidden_weights @ u_s + hidden_biases)
+            + output_biases
+        y = y_min + (y_max - y_min) * (y_s - low) / (high - low)
+
+    with ``(low, high) = scaled_range``. These are Eqs. 13 and 14 of Huang
+    et al. (2024, Comput. Chem. Eng. 183:108586), who use three hidden
+    neurons, and the network of Eq. D.1 of Shahab et al. (2026, Comput.
+    Chem. Eng. 209:109593). The trained weights of those papers are not
+    published, so they are inputs here.
+
+    Parameters
+    ----------
+    hidden_weights : numpy.ndarray
+        Weights from the scaled inputs to the hidden neurons [-], shape
+        (num_hidden, 5), with the columns in the order of ``INPUT_NAMES``.
+    hidden_biases : numpy.ndarray
+        Biases of the hidden neurons [-], shape (num_hidden,).
+    output_weights : numpy.ndarray
+        Weights from the hidden neurons to the scaled Weibull parameters
+        [-], shape (5, num_hidden), with the rows in the order of
+        ``PARAMETER_NAMES``.
+    output_biases : numpy.ndarray
+        Biases of the scaled Weibull parameters [-], shape (5,).
+    input_ranges : numpy.ndarray
+        Smallest and largest value of each input in the training runs,
+        shape (2, 5), in the units of ``INPUT_UNITS``. They scale the
+        inputs and bound the settings at which the network is used.
+    parameter_ranges : numpy.ndarray
+        Smallest and largest value of each Weibull parameter in the
+        training runs, shape (2, 5), [-], [m], [m], [-], [-].
+    scaled_range : tuple of float, optional
+        Scaled values ``(low, high)`` of the smallest and the largest
+        training value [-]. Default (0.1, 0.9), from Eq. 13 of Huang et
+        al. (2024); it must be the range the weights were trained with.
+
+    Raises
+    ------
+    PharmaPyValueError
+        If an array does not have its shape or is not finite, if an input
+        has the same smallest and largest value, or if a range has a
+        smallest value that is not below (``scaled_range``) or is above
+        (``parameter_ranges``) the largest.
+
+    Notes
+    -----
+    Eq. 14 of Huang et al. (2024) and Eq. D.1 of Shahab et al. (2026) print
+    the hidden biases outside the hyperbolic tangent, where they would only
+    shift the output biases. They are added inside it here, as in the usual
+    hidden layer.
+
+    The network is empirical. It holds for the powder, the compactor and
+    the mill of its training runs, inside the ranges they cover; Huang et
+    al. (2024) note that it can give parameters outside the constraints of
+    the Weibull distribution beyond them.
+    """
+
+    def __init__(self, hidden_weights: np.ndarray, hidden_biases: np.ndarray,
+                 output_weights: np.ndarray, output_biases: np.ndarray,
+                 input_ranges: np.ndarray, parameter_ranges: np.ndarray,
+                 scaled_range: Tuple[float, float] = SCALED_RANGE) -> None:
+        """Check and store the network; see the class docstring."""
+        super().__init__(input_ranges)
+        num_parameters = len(PARAMETER_NAMES)
+        self.hidden_weights = _finite_array(
+            'hidden_weights', hidden_weights,
+            num_columns=NUM_INPUTS)  # [-]
+        num_hidden = len(self.hidden_weights)
+        self.hidden_biases = _finite_array(
+            'hidden_biases', hidden_biases, (num_hidden,))  # [-]
+        self.output_weights = _finite_array(
+            'output_weights', output_weights,
+            (num_parameters, num_hidden))  # [-]
+        self.output_biases = _finite_array(
+            'output_biases', output_biases, (num_parameters,))  # [-]
+        # [-], [m], [m], [-], [-]
+        self.parameter_ranges = _finite_array(
+            'parameter_ranges', parameter_ranges, (2, num_parameters))
+        self.scaled_range = tuple(_finite_array(
+            'scaled_range', scaled_range, (2,)))  # [-]
+
+        low, high = self.input_ranges
+        if np.any(low == high):
+            column, = _first_index(low == high)
+            raise PharmaPyValueError(
+                f"'input_ranges' has the same smallest and largest value "
+                f"for '{INPUT_NAMES[column]}', which cannot be scaled.")
+
+        if np.any(self.parameter_ranges[0] > self.parameter_ranges[1]):
+            column, = _first_index(
+                self.parameter_ranges[0] > self.parameter_ranges[1])
+            raise PharmaPyValueError(
+                "'parameter_ranges' has a smallest value above the largest "
+                f"for '{PARAMETER_NAMES[column]}'.")
+
+        if self.scaled_range[0] >= self.scaled_range[1]:
+            raise PharmaPyValueError(
+                "'scaled_range' must hold a smaller and then a larger "
+                f'value; got {self.scaled_range}.')
+
+    @classmethod
+    def from_files(cls, folder: Union[str, PathLike],
+                   scaled_range: Tuple[float, float] = SCALED_RANGE
+                   ) -> 'NetworkGranuleSize':
+        """Build the network from the six files of the PharmaPy 2.0 model.
+
+        Parameters
+        ----------
+        folder : str or os.PathLike
+            Folder with comma-separated tables of numbers without headers:
+            ``L1.csv`` with the hidden weights, shape (num_hidden, 5);
+            ``L1_const.csv`` with the hidden biases, one per row;
+            ``L2.csv`` with the output weights, shape (5, num_hidden);
+            ``L2_const.csv`` with the output biases, one per row;
+            ``U_max_min.csv`` with the largest (first row) and the smallest
+            (second row) value of each input in the training runs, in um,
+            um, rev/min, mm and [-]; and ``Y_max_min.csv`` with the largest
+            and the smallest value of each Weibull parameter, with the
+            size parameters in um.
+        scaled_range : tuple of float, optional
+            Scaled values of the smallest and the largest training value
+            [-]. Default (0.1, 0.9), as in Eq. 13 of Huang et al. (2024).
+
+        Returns
+        -------
+        NetworkGranuleSize
+            The network, with its ranges converted to m and rev/s.
+
+        Raises
+        ------
+        PharmaPyValueError
+            If a file is missing or is not a table of numbers, if the
+            biases are not one per row, or if the constructor refuses the
+            arrays.
+
+        Notes
+        -----
+        The layout is that of the mill model of Shahab et al. (2026), which
+        feeds the screen sizes in um, the mill speed in rev/min and the
+        rotor-screen gap in mm to the network and reads the size parameters
+        in um.
+        """
+        folder = Path(folder)
+        tables = {}
+        for name, file_name in NETWORK_FILES.items():
+            path = folder / file_name
+            if not path.is_file():
+                raise PharmaPyValueError(
+                    f"The folder '{folder}' has no file '{file_name}' for "
+                    f"the '{name}' of the network.")
+
+            try:
+                tables[name] = np.loadtxt(path, delimiter=',', ndmin=2)
+            except ValueError as error:
+                raise PharmaPyValueError(
+                    f"'{path}' is not a comma-separated table of numbers "
+                    f'without a header: {error}') from None
+
+        for name in ('hidden_biases', 'output_biases'):
+            if tables[name].shape[1] != 1:
+                raise PharmaPyValueError(
+                    f"'{NETWORK_FILES[name]}' must hold one bias per row; "
+                    f'got the shape {tables[name].shape}.')
+
+            tables[name] = tables[name][:, 0]
+
+        factors = np.array([factor for _, factor in _RUN_COLUMNS])
+        for name, to_si in (('input_ranges', factors[:NUM_INPUTS]),
+                            ('parameter_ranges', factors[NUM_INPUTS:])):
+            if tables[name].shape != (2, len(to_si)):
+                raise PharmaPyValueError(
+                    f"'{NETWORK_FILES[name]}' must hold the largest and "
+                    f'then the smallest values in two rows of {len(to_si)}'
+                    f'; got the shape {tables[name].shape}.')
+
+            # The files hold the largest values first.
+            tables[name] = tables[name][::-1] * to_si
+
+        return cls(scaled_range=scaled_range, **tables)
+
+    def _parameters(self, inputs: np.ndarray) -> np.ndarray:
+        """Evaluate the network; see the base class.
+
+        Parameters
+        ----------
+        inputs : numpy.ndarray
+            Inputs in the order and units of ``INPUT_NAMES`` and
+            ``INPUT_UNITS``, shape (num_points, 5).
+
+        Returns
+        -------
+        numpy.ndarray
+            Weibull parameters, [-], [m], [m], [-], [-], shape
+            (num_points, 5).
+        """
+        low, high = self.scaled_range  # [-]
+        input_low, input_high = self.input_ranges
+        parameter_low, parameter_high = self.parameter_ranges
+        scaled_inputs = low + (high - low) * (inputs - input_low) / (
+            input_high - input_low)  # [-]
+        hidden = np.tanh(scaled_inputs @ self.hidden_weights.T
+                         + self.hidden_biases)  # [-]
+        scaled_parameters = (hidden @ self.output_weights.T
+                             + self.output_biases)  # [-]
+
+        return parameter_low + (parameter_high - parameter_low) * (
+            scaled_parameters - low) / (high - low)
