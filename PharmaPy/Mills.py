@@ -8,6 +8,7 @@ ribbon solid fraction.
 """
 
 import csv
+import sys
 from collections import namedtuple
 from importlib.resources import files
 from os import PathLike
@@ -84,7 +85,7 @@ MillingRuns = namedtuple('MillingRuns', 'names roles inputs parameters')
 # the smallest relative tolerance that SciPy's bracketing root finders
 # accept. A halved bracket always reaches it, because two neighbouring
 # doubles are closer than that.
-PERCENTILE_RTOL = 4 * np.finfo(float).eps
+PERCENTILE_RTOL = 4 * sys.float_info.epsilon
 
 
 def _first_index(mask: np.ndarray) -> Tuple[int, ...]:

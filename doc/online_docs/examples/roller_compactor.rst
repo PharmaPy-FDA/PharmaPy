@@ -415,7 +415,7 @@ Limits of the model
   additive volumes, and the mass throughput is proportional to it.
 - There is no energy balance: the ribbon takes the temperature and pressure of
   the inlet. An inlet or a charge with a particle size distribution is refused.
-  Milling the ribbon into granules is not modelled.
+  Milling the ribbon into granules is on the :doc:`ribbon_mill` page.
 - After the last sample of a feed profile the feed keeps that sample.
 - The units are assigned to each other by hand, as above. Connecting them in a
   ``SimulationExec`` flowsheet is not supported yet.
