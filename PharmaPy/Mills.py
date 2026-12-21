@@ -12,12 +12,19 @@ from collections import namedtuple
 from importlib.resources import files
 from os import PathLike
 from pathlib import Path
-from typing import Optional, Tuple, Union
+from typing import Optional, Sequence, Tuple, Union
 
 import numpy as np
 
-from PharmaPy.Errors import PharmaPyNonImplementedError, PharmaPyValueError
+from PharmaPy.Blenders import _present_fractions, _species_flow_profile
+from PharmaPy.Errors import (PharmaPyNonImplementedError,
+                             PharmaPySpecificationError, PharmaPyTypeError,
+                             PharmaPyValueError)
+from PharmaPy.Feeders import (_attach_outlet_profile, _require_finite,
+                              _resolve_solve_times)
+from PharmaPy.Results import DynamicResult
 from PharmaPy.RollerCompactors import _require_values
+from PharmaPy.Streams import SolidStream
 
 METRE_PER_MICROMETRE = 1.0e-6  # [m/um], exact
 METRE_PER_MILLIMETRE = 1.0e-3  # [m/mm], exact
@@ -66,6 +73,9 @@ NETWORK_FILES = {'hidden_weights': 'L1.csv',
                  'output_biases': 'L2_const.csv',
                  'input_ranges': 'U_max_min.csv',
                  'parameter_ranges': 'Y_max_min.csv'}
+# Sizes that a mill reports and the volume fraction [-] below each: the
+# D10, D50 and D90 that Huang et al. (2024) compare in their Fig. 8.
+REPORTED_PERCENTILES = (('d10', 0.10), ('d50', 0.50), ('d90', 0.90))
 
 MillingRuns = namedtuple('MillingRuns', 'names roles inputs parameters')
 
@@ -1021,3 +1031,496 @@ class NetworkGranuleSize(_GranuleSizeModel):
 
         return parameter_low + (parameter_high - parameter_low) * (
             scaled_parameters - low) / (high - low)
+
+
+class RibbonMill:
+    """Mill that breaks the ribbon of a roller compactor into granules.
+
+    The mill holds no material. At every time the granules leave at the
+    mass flow and the composition at which the ribbon enters, with the size
+    distribution that ``size_model`` gives at the mill settings and the
+    solid fraction of that ribbon::
+
+        granule_flow(t) = ribbon_flow(t)
+        distribution(t) = size_model.distribution(
+            upper_screen, lower_screen, mill_speed, rotor_screen_gap,
+            ribbon_solid_fraction(t))
+
+    This is the mill of Appendix D of Shahab et al. (2026, Comput. Chem.
+    Eng. 209:109593) and of section 2.2 of Huang et al. (2024, Comput.
+    Chem. Eng. 183:108586), which are static maps without a balance.
+
+    The inlet is constant, or follows the profiles that the outlet of a
+    solved roller compactor carries, linear between their samples.
+
+    Assumptions: the granules leave without delay, since no source gives a
+    holdup or a residence time of the mill; there is no energy balance, so
+    the granules take the temperature and pressure of the inlet; and the
+    size distribution is by volume and is carried as the five parameters of
+    a ``BimodalWeibull``, not as a population of a solid phase.
+
+    Parameters
+    ----------
+    size_model : LinearGranuleSize, NetworkGranuleSize or BimodalWeibull
+        Regression that gives the size distribution from the mill settings
+        and the ribbon solid fraction, or one given distribution, for
+        example a measured one, that the granules have whatever the
+        settings.
+    upper_screen : float, optional
+        Opening of the upper screen [m]. The four settings are required
+        with a regression and are not accepted with a given distribution.
+        They can be reassigned between solves.
+    lower_screen : float, optional
+        Opening of the lower screen [m].
+    mill_speed : float, optional
+        Rotation speed of the mill rotors [rev/s].
+    rotor_screen_gap : float, optional
+        Distance between a rotor and its screen [m].
+
+    Attributes
+    ----------
+    elapsed_time : float
+        Time the mill has been solved for [s].
+
+    Raises
+    ------
+    PharmaPyTypeError
+        If ``size_model`` is none of the three types.
+    PharmaPyValueError
+        If a given distribution holds more than one distribution, or a
+        setting is not finite and positive.
+    PharmaPySpecificationError
+        If a setting is missing with a regression, or is given with a
+        distribution that does not depend on it.
+    """
+
+    def __init__(self, size_model: Union[_GranuleSizeModel, BimodalWeibull],
+                 upper_screen: Optional[float] = None,
+                 lower_screen: Optional[float] = None,
+                 mill_speed: Optional[float] = None,
+                 rotor_screen_gap: Optional[float] = None) -> None:
+        """Check and store the model; see the class docstring."""
+        if not isinstance(size_model, (_GranuleSizeModel, BimodalWeibull)):
+            raise PharmaPyTypeError(
+                "'size_model' must be a LinearGranuleSize, a "
+                'NetworkGranuleSize or a BimodalWeibull; got '
+                f'{type(size_model).__name__}.')
+
+        settings = dict(upper_screen=upper_screen, lower_screen=lower_screen,
+                        mill_speed=mill_speed,
+                        rotor_screen_gap=rotor_screen_gap)
+        given = [name for name, value in settings.items()
+                 if value is not None]
+        if isinstance(size_model, BimodalWeibull):
+            if size_model.shape != ():
+                raise PharmaPyValueError(
+                    "A BimodalWeibull given as 'size_model' must hold one "
+                    f'distribution; got the shape {size_model.shape}.')
+
+            if given:
+                raise PharmaPySpecificationError(
+                    f'The mill settings {given} have no effect on a given '
+                    'size distribution. Leave them out, or give a '
+                    'regression as the size model.')
+        else:
+            missing = [name for name in settings if name not in given]
+            if missing:
+                raise PharmaPySpecificationError(
+                    f'A {type(size_model).__name__} needs the mill settings '
+                    f'{missing}.')
+
+            for name, value in settings.items():
+                _require_finite(name, value)
+
+        self.size_model = size_model
+        self.upper_screen = upper_screen  # [m]
+        self.lower_screen = lower_screen  # [m]
+        self.mill_speed = mill_speed  # [rev/s]
+        self.rotor_screen_gap = rotor_screen_gap  # [m]
+        self.elapsed_time = 0.0  # [s]
+        self._Inlet = None
+
+    @property
+    def _uses_ribbon(self) -> bool:
+        """Whether the size model depends on the ribbon and the settings."""
+        return isinstance(self.size_model, _GranuleSizeModel)
+
+    def _solid_fraction_profile(self, inlet: SolidStream
+                                ) -> Optional[np.ndarray]:
+        """Read the ribbon solid fraction that an inlet carries.
+
+        Parameters
+        ----------
+        inlet : SolidStream
+            Ribbon stream.
+
+        Returns
+        -------
+        numpy.ndarray or None
+            Solid fraction of the ribbon [-]: at the samples of the
+            profiles of the inlet, shape (num_samples,), or its one
+            constant value, shape (1,). None if the inlet does not state
+            it.
+
+        Raises
+        ------
+        PharmaPyValueError
+            If the solid fraction is not finite, is outside 0 to 1, or
+            does not have one value per sample of the profiles.
+        """
+        if getattr(inlet, 'time_upstream', None) is None:
+            stated = getattr(inlet, 'solid_fraction', None)
+            num_values = 1
+        else:
+            stated = (getattr(inlet, 'y_inlet', None) or {}).get(
+                'solid_fraction')
+            num_values = np.size(inlet.time_upstream)
+
+        if stated is None:
+            return None
+
+        fraction = np.atleast_1d(
+            _require_values('solid_fraction of the inlet', stated))  # [-]
+        if fraction.shape != (num_values,) or np.any(fraction > 1):
+            raise PharmaPyValueError(
+                "The 'solid_fraction' of the inlet must be between 0 and 1 "
+                f'[-], with the shape ({num_values},) of its samples; got '
+                f'the shape {fraction.shape} and a largest value of '
+                f'{fraction.max():g}.')
+
+        return fraction
+
+    @property
+    def Inlet(self) -> Optional[SolidStream]:
+        """Ribbon stream that enters the mill, or None."""
+        return self._Inlet
+
+    @Inlet.setter
+    def Inlet(self, inlet: SolidStream) -> None:
+        """Assign the ribbon stream that enters the mill.
+
+        Parameters
+        ----------
+        inlet : SolidStream
+            Ribbon stream with a mass flow [kg/s] of zero or more. With a
+            regression as the size model it must state the solid fraction
+            of the ribbon [-]: as its ``solid_fraction`` attribute, or
+            under ``'solid_fraction'`` in the profiles that the outlet of
+            a solved roller compactor carries, which are then read instead
+            of its final mass flow, composition and solid fraction.
+
+        Raises
+        ------
+        PharmaPyTypeError
+            If the inlet is not a ``SolidStream``.
+        PharmaPyValueError
+            If its mass flow is not finite or is negative, its species
+            differ from those of an earlier inlet, or its profiles or its
+            solid fraction are malformed.
+        PharmaPySpecificationError
+            If the size model needs the solid fraction of the ribbon and
+            the inlet does not state it.
+        PharmaPyNonImplementedError
+            If the inlet carries a size distribution.
+        """
+        if not isinstance(inlet, SolidStream):
+            raise PharmaPyTypeError(
+                "'Inlet' takes one SolidStream; got "
+                f'{type(inlet).__name__}.')
+
+        _require_finite('mass_flow of the inlet', inlet.mass_flow,
+                        strict=False)
+        species = list(inlet.name_species)
+        if self._Inlet is not None and species != self.name_species:
+            raise PharmaPyValueError(
+                'The inlet must keep the species of the ribbon mill, '
+                f'{self.name_species}; got {species}.')
+
+        if hasattr(inlet, 'distrib'):
+            raise PharmaPyNonImplementedError(
+                'RibbonMill takes a ribbon, which has no particle size '
+                'distribution: give an inlet without one.')
+
+        _species_flow_profile(inlet, len(species))
+        if self._solid_fraction_profile(inlet) is None and self._uses_ribbon:
+            raise PharmaPySpecificationError(
+                f'A {type(self.size_model).__name__} needs the solid '
+                "fraction of the ribbon [-]: set 'solid_fraction' on the "
+                'inlet, or give the outlet of a solved RollerCompactor.')
+
+        self._Inlet = inlet
+        self.name_species = species
+        self.nomenclature()
+
+    def nomenclature(self) -> None:
+        """Declare the quantities that the mill reports.
+
+        Notes
+        -----
+        The mill has no differential states. It reports the mass flow
+        [kg/s] and the mass fractions [-] of the granules, the solid
+        fraction of the ribbon [-], the five parameters of the size
+        distribution and the sizes d10, d50 and d90 [m].
+        """
+        species = self.name_species
+        self.states_di = {}
+        self.fstates_di = {
+            'mass_flow': {'type': 'alg', 'dim': 1, 'units': 'kg/s'},
+            'mass_frac': {'type': 'alg', 'dim': len(species),
+                          'index': species, 'units': ''},
+            'ribbon_solid_fraction': {'type': 'alg', 'dim': 1, 'units': ''}}
+        for name in PARAMETER_NAMES:
+            units = 'm' if name.endswith('_size') else ''
+            self.fstates_di[name] = {'type': 'alg', 'dim': 1,
+                                     'units': units}
+
+        for name, _ in REPORTED_PERCENTILES:
+            self.fstates_di[name] = {'type': 'alg', 'dim': 1, 'units': 'm'}
+
+        self.name_states = []
+        self.dim_states = []
+
+    def _ribbon(self, times: np.ndarray
+                ) -> Tuple[np.ndarray, np.ndarray, np.ndarray]:
+        """Evaluate the ribbon that enters the mill at given times.
+
+        Parameters
+        ----------
+        times : numpy.ndarray
+            Times on the time axis of the mill [s], shape (num_times,),
+            none before the first sample of an inlet with profiles.
+
+        Returns
+        -------
+        mass_flow : numpy.ndarray
+            Mass flow of the ribbon [kg/s], shape (num_times,).
+        mass_frac : numpy.ndarray
+            Mass fractions of the ribbon [-], shape
+            (num_times, num_species). While nothing flows they are those
+            that the inlet states.
+        solid_fraction : numpy.ndarray
+            Solid fraction of the ribbon [-], shape (num_times,); NaN if
+            the inlet does not state it.
+
+        Notes
+        -----
+        The flow of each species and the solid fraction are linear between
+        the samples of the inlet and stay at the last sample after it. A
+        species that the inlet stores at the zero sentinel of
+        ``PharmaPy.Phases`` is absent, see
+        ``PharmaPy.Blenders._present_fractions``.
+        """
+        inlet = self._Inlet
+        num_species = len(self.name_species)
+        profile = _species_flow_profile(inlet, num_species)
+        stated = self._solid_fraction_profile(inlet)
+        if profile is None:
+            sample_times = np.array([self.elapsed_time])  # [s]
+            stated_frac = _present_fractions(np.asarray(
+                inlet.mass_frac, dtype=float))[np.newaxis]  # [-]
+            species_flow = inlet.mass_flow * stated_frac  # [kg/s]
+        else:
+            sample_times, species_flow = profile  # [s], [kg/s]
+            stated_frac = _present_fractions(np.atleast_2d(np.asarray(
+                inlet.y_inlet['mass_frac'], dtype=float)))  # [-]
+
+        def at_times(samples: np.ndarray) -> np.ndarray:
+            """Interpolate columns of samples of the inlet at the times.
+
+            Parameters
+            ----------
+            samples : numpy.ndarray
+                Values at the samples of the inlet, in their own unit,
+                shape (num_samples, num_columns).
+
+            Returns
+            -------
+            numpy.ndarray
+                Values at ``times``, linear between the samples and
+                constant after the last, shape (num_times, num_columns).
+            """
+            return np.column_stack([
+                np.interp(times, sample_times, column)
+                for column in samples.T])
+
+        flows = at_times(species_flow)  # [kg/s]
+        mass_flow = flows.sum(axis=1)  # [kg/s]
+        flowing = mass_flow > 0
+        mass_frac = at_times(stated_frac)  # [-]
+        mass_frac[flowing] = (flows[flowing]
+                              / mass_flow[flowing, np.newaxis])
+        if stated is None:
+            solid_fraction = np.full(times.size, np.nan)  # [-]
+        else:
+            solid_fraction = at_times(stated[:, np.newaxis])[:, 0]  # [-]
+
+        return mass_flow, mass_frac, solid_fraction
+
+    def solve_unit(self, runtime: Optional[float] = None,
+                   time_grid: Optional[Sequence[float]] = None
+                   ) -> Tuple[np.ndarray, np.ndarray]:
+        """Evaluate the granules that leave the mill over a time span.
+
+        Parameters
+        ----------
+        runtime : float, optional
+            Duration of the span [s], zero or positive. The reported times
+            are its two ends and the samples of the inlet between them.
+        time_grid : sequence of float, optional
+            Times to report [s], strictly increasing, on the time axis of
+            the mill, which starts at zero and continues over consecutive
+            solves. Give ``runtime`` or ``time_grid``.
+
+        Returns
+        -------
+        time : numpy.ndarray
+            Reported times [s], shape (num_times,).
+        parameters : numpy.ndarray
+            Parameters of the size distribution of the granules at those
+            times, in the order of ``PARAMETER_NAMES``, [-], [m], [m],
+            [-], [-], shape (num_times, 5); NaN while no ribbon enters.
+
+        Raises
+        ------
+        PharmaPySpecificationError
+            If no stream has been assigned to ``Inlet``, or the profiles
+            of the inlet start after the elapsed time of the mill.
+        PharmaPyValueError
+            If the time arguments are invalid, the profiles of the inlet
+            are malformed, or the size model refuses the mill settings or
+            the solid fraction of the ribbon at a time at which ribbon
+            enters.
+
+        Notes
+        -----
+        The mill is not integrated: each reported time is evaluated on its
+        own. A refusal raises before anything is published, so the mill is
+        left as it was. The two returned arrays are copies of those that
+        ``result`` holds.
+        """
+        if self._Inlet is None:
+            raise PharmaPySpecificationError(
+                "Assign a SolidStream to 'Inlet' before solving the ribbon "
+                'mill.')
+
+        start_time = self.elapsed_time  # [s]
+        report_times, final_time = _resolve_solve_times(
+            start_time, runtime, time_grid, 'ribbon mill')
+        sample_times = getattr(self._Inlet, 'time_upstream', None)
+        if sample_times is not None:
+            sample_times = np.atleast_1d(
+                np.asarray(sample_times, dtype=float))  # [s]
+            if sample_times[0] > start_time:
+                raise PharmaPySpecificationError(
+                    'The profiles of the inlet start at '
+                    f'{sample_times[0]:g} s, after the elapsed time of the '
+                    f'ribbon mill ({start_time:g} s), so its ribbon until '
+                    'then is unknown. Solve the ribbon mill on the time '
+                    'axis of the unit that feeds it.')
+
+        if report_times is None:
+            between = np.array([]) if sample_times is None else sample_times[
+                (sample_times > start_time) & (sample_times < final_time)]
+            report_times = np.unique(np.concatenate(
+                [[start_time], between, [final_time]]))  # [s]
+        else:
+            # The result must not share the array of the caller.
+            report_times = report_times.copy()  # [s]
+
+        mass_flow, mass_frac, solid_fraction = self._ribbon(report_times)
+        milling = mass_flow > 0
+        parameters = np.full((report_times.size, len(PARAMETER_NAMES)),
+                             np.nan)  # [-], [m], [m], [-], [-]
+        percentiles = np.full((report_times.size, len(REPORTED_PERCENTILES)),
+                              np.nan)  # [m]
+        final = None
+        if np.any(milling):
+            if self._uses_ribbon:
+                produced = self.size_model.distribution(
+                    self.upper_screen, self.lower_screen, self.mill_speed,
+                    self.rotor_screen_gap, solid_fraction[milling])
+            else:
+                produced = self.size_model
+
+            for column, name in enumerate(PARAMETER_NAMES):
+                parameters[milling, column] = getattr(produced, name)
+
+            percentiles[milling] = produced.percentile(
+                [fraction for _, fraction in REPORTED_PERCENTILES])
+            if milling[-1]:
+                final = BimodalWeibull(*parameters[-1])
+
+        self.retrieve_results(report_times, parameters, mass_flow, mass_frac,
+                              solid_fraction, percentiles, final)
+
+        return report_times.copy(), parameters.copy()
+
+    def retrieve_results(self, time: np.ndarray, parameters: np.ndarray,
+                         mass_flow: np.ndarray, mass_frac: np.ndarray,
+                         solid_fraction: np.ndarray, percentiles: np.ndarray,
+                         final: Optional[BimodalWeibull]) -> None:
+        """Publish the profiles, the elapsed time and the granule stream.
+
+        Parameters
+        ----------
+        time : numpy.ndarray
+            Reported times [s], shape (num_times,).
+        parameters : numpy.ndarray
+            Parameters of the size distribution, [-], [m], [m], [-], [-],
+            shape (num_times, 5); NaN while no ribbon enters.
+        mass_flow : numpy.ndarray
+            Mass flow of the granules [kg/s], shape (num_times,).
+        mass_frac : numpy.ndarray
+            Mass fractions of the granules [-], shape
+            (num_times, num_species).
+        solid_fraction : numpy.ndarray
+            Solid fraction of the ribbon [-], shape (num_times,).
+        percentiles : numpy.ndarray
+            Sizes d10, d50 and d90 of the granules [m], shape
+            (num_times, 3); NaN while no ribbon enters.
+        final : BimodalWeibull or None
+            Size distribution at the last time; None if no ribbon enters
+            then.
+
+        Notes
+        -----
+        ``result`` holds ``time`` [s], ``mass_flow`` [kg/s], ``mass_frac``
+        [-] with shape (num_times, num_species), ``ribbon_solid_fraction``
+        [-], the five parameters by their names in ``PARAMETER_NAMES`` and
+        ``d10``, ``d50`` and ``d90`` [m]. ``Outlet`` is a ``SolidStream``
+        with the final mass flow and mass fractions and the temperature
+        and pressure of the inlet. Its ``size_distribution`` attribute is
+        ``final``. It also carries the profiles of this solve, see
+        ``PharmaPy.Feeders._attach_outlet_profile``, with every quantity
+        of ``result`` but the time under its name.
+        """
+        profiles = {'time': time, 'mass_flow': mass_flow,
+                    'mass_frac': mass_frac,
+                    'ribbon_solid_fraction': solid_fraction}
+        for column, name in enumerate(PARAMETER_NAMES):
+            profiles[name] = parameters[:, column]
+
+        for column, (name, _) in enumerate(REPORTED_PERCENTILES):
+            profiles[name] = percentiles[:, column]
+
+        self.result = DynamicResult(self.states_di, self.fstates_di,
+                                    **profiles)
+        self.outputs = profiles
+        self.elapsed_time = float(time[-1])  # [s]
+
+        inlet = self._Inlet
+        final_flow = float(mass_flow[-1])  # [kg/s]
+        self.Outlet = SolidStream(
+            inlet.path_data, temp=inlet.temp, pres=inlet.pres,
+            mass_flow=final_flow, mass_frac=mass_frac[-1].copy(),
+            temp_ref=inlet.temp_ref)
+        if not hasattr(self.Outlet, 'vol'):
+            # A stream built from its composition gains a volume flow with
+            # its mass flow.
+            self.Outlet.updatePhase(mass_flow=final_flow)
+
+        self.Outlet.size_distribution = final
+        _attach_outlet_profile(self.Outlet, time, mass_flow, mass_frac)
+        for name, values in profiles.items():
+            if name not in ('time', 'mass_flow', 'mass_frac'):
+                self.Outlet.y_upstream[name] = values.copy()
