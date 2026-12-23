@@ -1,17 +1,19 @@
 """Rotary tablet presses.
 
 A rotary press fills a die with powder, closes it between two punches and
-ejects a tablet. The force on the punches, the density of the tablet and
-its tensile strength follow from the relative density to which the punches
-compress the powder.
+ejects a tablet. The mass of the tablet follows from the bulk density of
+the powder, the volume of the open die and a filling efficacy. The force on
+the punches, the density of the tablet and its tensile strength follow from
+the relative density to which the punches compress the powder.
 """
 
-from typing import Union
+from typing import Sequence, Tuple, Union
 
 import numpy as np
 
 from PharmaPy.Errors import PharmaPyValueError
 from PharmaPy.Feeders import _require_finite
+from PharmaPy.Mills import RANGE_RTOL, _finite_array, _first_index
 from PharmaPy.RollerCompactors import _require_values
 
 
@@ -139,6 +141,177 @@ class DieTooling:
         band = _require_values('thickness', thickness)  # [m]
 
         return self.punch_area * band + 2 * self.cup_volume
+
+
+class FillingEfficacy:
+    """Mass of powder in the open die over the mass at its bulk density.
+
+    The feed frame does not fill the die at the bulk density of the powder:
+    a tablet weighs ``efficacy * bulk_density * fill_volume``. The efficacy
+    is regressed on two ratios of press settings, ``speed_ratio``, the
+    feed frame speed over the turret speed, and ``fill_ratio``, the dosing
+    position over the die diameter::
+
+        efficacy = intercept + speed_coefficient * speed_ratio
+            + fill_coefficient * fill_ratio
+            + fill_squared_coefficient * fill_ratio ** 2
+
+    This is Eq. 4 of Bachawala et al. (2025, Pharmaceuticals 18:1514) with
+    the regression of its Tables 5 and 6, and without the intercept it is
+    Eq. E.4 of Shahab et al. (2026, Comput. Chem. Eng. 209:109593).
+
+    Parameters
+    ----------
+    speed_coefficient : float
+        Change of the efficacy per unit of ``speed_ratio`` [-].
+    fill_coefficient : float
+        Coefficient of ``fill_ratio`` [-].
+    fill_squared_coefficient : float
+        Coefficient of the square of ``fill_ratio`` [-].
+    speed_ratio_range : sequence of float
+        Smallest and largest ``speed_ratio`` among the tablets behind the
+        regression [-], both positive.
+    fill_ratio_range : sequence of float
+        Smallest and largest ``fill_ratio`` among those tablets [-], both
+        positive.
+    intercept : float, optional
+        Efficacy that the regression leaves at ratios of zero [-]. Default
+        zero, which is the form of Shahab et al. (2026).
+
+    Raises
+    ------
+    PharmaPyValueError
+        If a coefficient is not finite, or if a range does not hold two
+        finite positive values with the first not above the second.
+
+    Notes
+    -----
+    The coefficients are regressed from the tablets of one powder in one
+    press with one tooling. The efficacy is a regression and is not used
+    outside the two ranges; a range of zero width is a setting that was
+    not varied.
+
+    Eq. E.4 of Shahab et al. (2026) prints the speed term with a minus
+    sign, and its Table E.8 lists the coefficient as 1.289. The tablet
+    weight of 161 mg that the paper reports follows with
+    ``speed_coefficient`` of +0.1289, which is the form and the value of
+    Table 4.17 of Bachawala (2024, PhD thesis, Purdue University).
+    """
+
+    def __init__(self, speed_coefficient: float, fill_coefficient: float,
+                 fill_squared_coefficient: float,
+                 speed_ratio_range: Sequence[float],
+                 fill_ratio_range: Sequence[float],
+                 intercept: float = 0.0) -> None:
+        """Store the regression; see the class docstring."""
+        coefficients = (('speed_coefficient', speed_coefficient),
+                        ('fill_coefficient', fill_coefficient),
+                        ('fill_squared_coefficient',
+                         fill_squared_coefficient),
+                        ('intercept', intercept))
+        for name, value in coefficients:
+            setattr(self, name, float(_finite_array(name, value, ())))  # [-]
+
+        self.speed_ratio_range = self._range('speed_ratio_range',
+                                             speed_ratio_range)  # [-]
+        self.fill_ratio_range = self._range('fill_ratio_range',
+                                            fill_ratio_range)  # [-]
+
+    @staticmethod
+    def _range(name: str, values: Sequence[float]) -> Tuple[float, float]:
+        """Return a range of a ratio after checking it.
+
+        Parameters
+        ----------
+        name : str
+            Name of the range used in the error message.
+        values : sequence of float
+            Smallest and largest value of the ratio [-].
+
+        Returns
+        -------
+        tuple of float
+            The smallest and the largest value [-].
+
+        Raises
+        ------
+        PharmaPyValueError
+            If the range does not hold two finite positive values with the
+            first not above the second.
+        """
+        low, high = _finite_array(name, values, (2,))  # [-]
+
+        if low <= 0 or low > high:
+            raise PharmaPyValueError(
+                f"'{name}' must hold a positive smallest value and then a "
+                f'largest value that is not below it; got ({low:g}, '
+                f'{high:g}).')
+
+        return float(low), float(high)
+
+    def efficacy(self, speed_ratio: Union[float, np.ndarray],
+                 fill_ratio: Union[float, np.ndarray]
+                 ) -> Union[float, np.ndarray]:
+        """Evaluate the filling efficacy at press settings.
+
+        Parameters
+        ----------
+        speed_ratio : float or numpy.ndarray
+            Feed frame speed over turret speed [-], any shape.
+        fill_ratio : float or numpy.ndarray
+            Dosing position over die diameter [-], any shape that
+            broadcasts with ``speed_ratio``.
+
+        Returns
+        -------
+        float or numpy.ndarray
+            Tablet mass over the bulk density times the volume of the open
+            die [-], with the shape the two inputs broadcast to.
+
+        Raises
+        ------
+        PharmaPyValueError
+            If an input is not finite or is negative, if it is outside
+            its range, if the two inputs do not broadcast, or if the
+            regression gives an efficacy that is not positive.
+        """
+        given = (('speed_ratio', speed_ratio, self.speed_ratio_range),
+                 ('fill_ratio', fill_ratio, self.fill_ratio_range))
+        checked = []
+        for name, values, (low, high) in given:
+            ratio = _require_values(name, values)  # [-]
+            outside = ((ratio < low * (1 - RANGE_RTOL))
+                       | (ratio > high * (1 + RANGE_RTOL)))
+            if np.any(outside):
+                raise PharmaPyValueError(
+                    f"'{name}' is {ratio[_first_index(outside)]:g} [-], "
+                    f'outside the range {low:g} to {high:g} [-] of the '
+                    'tablets behind this filling efficacy. It is a '
+                    'regression and is not used outside them.')
+
+            checked.append(ratio)
+
+        try:
+            speed, fill = np.broadcast_arrays(*checked)
+        except ValueError:
+            raise PharmaPyValueError(
+                "'speed_ratio' and 'fill_ratio' must be scalars or arrays "
+                f'of one shape; got the shapes {checked[0].shape} and '
+                f'{checked[1].shape}.') from None
+
+        efficacy = (self.intercept + self.speed_coefficient * speed
+                    + self.fill_coefficient * fill
+                    + self.fill_squared_coefficient * fill ** 2)  # [-]
+
+        if np.any(efficacy <= 0):
+            index = _first_index(efficacy <= 0)
+            raise PharmaPyValueError(
+                f'The filling efficacy is {efficacy[index]:g} at a speed '
+                f'ratio of {speed[index]:g} and a fill ratio of '
+                f'{fill[index]:g}; a die that holds powder has a positive '
+                'efficacy. Check the coefficients and the two ranges.')
+
+        return efficacy
 
 
 class TabletCompaction:
