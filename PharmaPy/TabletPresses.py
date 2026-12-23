@@ -4,17 +4,39 @@ A rotary press fills a die with powder, closes it between two punches and
 ejects a tablet. The mass of the tablet follows from the bulk density of
 the powder, the volume of the open die and a filling efficacy. The force on
 the punches, the density of the tablet and its tensile strength follow from
-the relative density to which the punches compress the powder.
+the relative density to which the punches compress the powder. A hopper
+above the press takes the difference between the powder fed and the tablets
+made.
 """
 
-from typing import Sequence, Tuple, Union
+from typing import Callable, Dict, Optional, Sequence, Tuple, Union
 
 import numpy as np
+from scipy.integrate import solve_ivp
+from scipy.optimize import brentq
 
-from PharmaPy.Errors import PharmaPyValueError
-from PharmaPy.Feeders import _require_finite
+from PharmaPy.Blenders import _present_fractions, _species_flow_profile
+from PharmaPy.Errors import (PharmaPyNonImplementedError,
+                             PharmaPySpecificationError, PharmaPyTypeError,
+                             PharmaPyValueError)
+from PharmaPy.Feeders import (SOLVER_ATOL, SOLVER_METHOD,
+                              _attach_outlet_profile, _require_finite,
+                              _resolve_solve_times)
 from PharmaPy.Mills import RANGE_RTOL, _finite_array, _first_index
-from PharmaPy.RollerCompactors import _require_values
+from PharmaPy.Phases import SolidPhase
+from PharmaPy.Results import DynamicResult
+from PharmaPy.RollerCompactors import (COMPACTOR_RTOL, RollerCompactor,
+                                       _FeedHistory, _require_values)
+from PharmaPy.Streams import SolidStream
+
+# [-], default relative tolerance of the hopper masses. The press
+# integrates the hopper masses less the mass fed, the form in which the
+# roller compactor integrates its hopper, and takes its tolerance.
+PRESS_RTOL = COMPACTOR_RTOL
+# Settings of the press that are positive numbers, in the order of the
+# arguments of ``TabletPress``: [m], [m], [rev/s], [rev/s], [kg/m**3].
+SETTING_NAMES = ('dosing_position', 'main_compression_thickness',
+                 'turret_speed', 'feed_frame_speed', 'bulk_density')
 
 
 class DieTooling:
@@ -592,3 +614,1035 @@ class TabletCompaction:
         return self.strength_at_full_density * (
             1 - (1 - formed) / (1 - self.strength_onset_density)
             * np.exp(formed - self.strength_onset_density))
+
+
+def _first_crossing(margin: Callable[[np.ndarray], np.ndarray],
+                    checks: np.ndarray) -> Optional[float]:
+    """Find the first time at which a margin falls below zero.
+
+    Parameters
+    ----------
+    margin : callable
+        Margin as a function of time [s], for a scalar or an array of
+        times, monotone between two consecutive ``checks`` and not
+        negative at the first one.
+    checks : numpy.ndarray
+        Times at which the margin is evaluated [s], increasing, shape
+        (num_checks,).
+
+    Returns
+    -------
+    float or None
+        Time [s] at which the margin first reaches zero on its way below
+        it, or None if it is not negative at any check.
+    """
+    below = np.flatnonzero(margin(checks) < 0)
+    if below.size == 0:
+        return None
+
+    first = below[0]
+
+    return float(brentq(margin, checks[first - 1], checks[first]))
+
+
+def _press_setting(name: str, meaning: str, optional: bool = False
+                   ) -> property:
+    """Build a press setting that is checked when it is assigned.
+
+    Parameters
+    ----------
+    name : str
+        Name of the setting, for the error message.
+    meaning : str
+        What the setting is and its unit, as the docstring of the
+        attribute.
+    optional : bool, optional
+        Whether the setting may be None, for a stage that a press can do
+        without. Default False.
+
+    Returns
+    -------
+    property
+        Attribute of ``TabletPress`` that holds a finite positive float,
+        or None if ``optional``.
+    """
+    stored = '_' + name
+
+    def read(press: 'TabletPress') -> Optional[float]:
+        """Read the setting.
+
+        Parameters
+        ----------
+        press : TabletPress
+            The press.
+
+        Returns
+        -------
+        float or None
+            The setting, in the unit that ``meaning`` states.
+        """
+        return getattr(press, stored)
+
+    def assign(press: 'TabletPress', value: Optional[float]) -> None:
+        """Store the setting.
+
+        Parameters
+        ----------
+        press : TabletPress
+            The press.
+        value : float or None
+            New value, in the unit that ``meaning`` states.
+
+        Raises
+        ------
+        PharmaPyValueError
+            If the value is not finite and positive. The press then keeps
+            the value it had.
+        """
+        if not (optional and value is None):
+            value = _require_finite(name, value)
+
+        setattr(press, stored, value)
+
+    return property(read, assign, doc=meaning)
+
+
+class TabletPress:
+    """Rotary tablet press with a feed hopper, at fixed settings.
+
+    The powder falls into a well-mixed hopper above the feed frame, and the
+    press draws it out as tablets at the rate that its settings fix. With
+    ``m_i`` the mass of species ``i`` in the hopper [kg] and ``F_in,i`` its
+    feed [kg/s]::
+
+        tablet_mass = filling.efficacy(feed_frame_speed / turret_speed,
+                                       dosing_position / die_diameter)
+            * bulk_density * tooling.fill_volume(dosing_position)
+        production = tablet_mass * num_stations * turret_speed
+
+        dm_i/dt = F_in,i - production * m_i / sum(m)
+        hopper_level = sum(m) / (bulk_density * hopper_area)
+
+    The punches close the die to ``main_compression_thickness``, which
+    sets the relative density of the compact::
+
+        in_die_density = tablet_mass / (true_density
+            * tooling.compact_volume(main_compression_thickness))
+        compression_force = compaction.pressure(in_die_density)
+            * tooling.punch_area
+
+    with ``true_density`` the solid density of the hopper powder
+    [kg/m**3], from the solid densities of its species with additive
+    volumes. The relative density of the ejected tablet and its tensile
+    strength follow from ``in_die_density`` through the compaction law. A
+    tablet has the composition of the hopper.
+
+    These are Eqs. E.1 to E.10 of Shahab et al. (2026, Comput. Chem. Eng.
+    209:109593), with the tablets made as the outflow of the hopper, which
+    is Eqs. 3.16 and 3.17 of Huang (2023, PhD thesis, Purdue University);
+    Eq. E.3 of Shahab et al. draws the bulk density times the fill volume,
+    which differs from the tablets by the filling efficacy. With
+    ``precompression_thickness`` the same law gives the force of the
+    pre-compression stage, Eqs. 4.9 to 4.11 of Huang (2023).
+
+    The feed is constant, or follows the profiles that the outlet of a
+    solved unit carries, linear between their samples.
+
+    Assumptions: the settings are held without delay, so the press sets
+    the production and the hopper takes the difference from the feed; the
+    hopper is well mixed; the powder in the hopper and in the die has the
+    bulk density ``bulk_density`` whatever its composition; the feed frame
+    holds no powder; there is no energy balance, so the tablets take the
+    temperature and pressure of the inlet; and the powder carries no size
+    distribution.
+
+    Parameters
+    ----------
+    tooling : DieTooling
+        Die and punches of every station.
+    filling : FillingEfficacy
+        Filling efficacy of the powder in this press.
+    compaction : TabletCompaction
+        Compaction law of the powder.
+    num_stations : int
+        Number of stations of the turret [-], each of which makes one
+        tablet per revolution.
+    hopper_area : float
+        Cross-section of the hopper [m**2].
+    dosing_position : float
+        Depth of the edge of the lower punch below the die table when the
+        die is filled [m].
+    main_compression_thickness : float
+        Distance between the edges of the punches at main compression [m].
+    turret_speed : float
+        Rotation speed of the turret [rev/s].
+    feed_frame_speed : float
+        Rotation speed of the feed frame paddles [rev/s].
+    bulk_density : float
+        Bulk density of the powder in the hopper [kg/m**3].
+    precompression_thickness : float, optional
+        Distance between the edges of the punches at pre-compression [m],
+        not below ``main_compression_thickness``. Default None, without a
+        pre-compression force.
+    hopper_height : float, optional
+        Height of the hopper [m], which the powder level may not exceed.
+        Default None, a hopper without a limit.
+
+    Attributes
+    ----------
+    hopper_mass : numpy.ndarray or None
+        Mass of each species in the hopper [kg], shape (num_species,). None
+        until ``Inlet`` or ``Phases`` is assigned; zero without a charge.
+    elapsed_time : float
+        Time the press has been solved for [s].
+
+    Raises
+    ------
+    PharmaPyTypeError
+        If ``tooling``, ``filling`` or ``compaction`` is of another type.
+    PharmaPyValueError
+        If ``num_stations`` is not a positive whole number, if the hopper
+        area, the hopper height or a setting is not finite and positive,
+        or if ``precompression_thickness`` is below
+        ``main_compression_thickness``. A setting is refused in the same
+        way when it is reassigned.
+
+    Notes
+    -----
+    The six settings from ``dosing_position`` to
+    ``precompression_thickness`` are attributes that can be reassigned
+    between solves. Each is checked when it is assigned. Settings outside
+    the ranges of ``filling`` or beyond the densities that ``compaction``
+    admits are refused at the solve.
+    """
+
+    dosing_position = _press_setting(
+        'dosing_position', 'Depth of the edge of the lower punch below the '
+        'die table when the die is filled [m].')
+    main_compression_thickness = _press_setting(
+        'main_compression_thickness', 'Distance between the edges of the '
+        'punches at main compression [m].')
+    turret_speed = _press_setting(
+        'turret_speed', 'Rotation speed of the turret [rev/s].')
+    feed_frame_speed = _press_setting(
+        'feed_frame_speed', 'Rotation speed of the feed frame paddles '
+        '[rev/s].')
+    bulk_density = _press_setting(
+        'bulk_density', 'Bulk density of the powder in the hopper '
+        '[kg/m**3].')
+    precompression_thickness = _press_setting(
+        'precompression_thickness', 'Distance between the edges of the '
+        'punches at pre-compression [m], or None without that stage.',
+        optional=True)
+
+    def __init__(self, tooling: DieTooling, filling: FillingEfficacy,
+                 compaction: TabletCompaction, num_stations: int,
+                 hopper_area: float, dosing_position: float,
+                 main_compression_thickness: float, turret_speed: float,
+                 feed_frame_speed: float, bulk_density: float,
+                 precompression_thickness: Optional[float] = None,
+                 hopper_height: Optional[float] = None) -> None:
+        """Store the parts and the settings; see the class docstring."""
+        parts = (('tooling', tooling, DieTooling),
+                 ('filling', filling, FillingEfficacy),
+                 ('compaction', compaction, TabletCompaction))
+        for name, part, kind in parts:
+            if not isinstance(part, kind):
+                raise PharmaPyTypeError(
+                    f"'{name}' must be a {kind.__name__}; got "
+                    f'{type(part).__name__}.')
+
+        stations = _require_finite('num_stations', num_stations)  # [-]
+        if stations != int(stations):
+            raise PharmaPyValueError(
+                "'num_stations' must be a whole number of stations; got "
+                f'{num_stations!r}.')
+
+        self.tooling = tooling
+        self.filling = filling
+        self.compaction = compaction
+        self.num_stations = int(stations)  # [-]
+        self.hopper_area = _require_finite('hopper_area',
+                                           hopper_area)  # [m**2]
+        self.hopper_height = None if hopper_height is None else \
+            _require_finite('hopper_height', hopper_height)  # [m]
+        self.dosing_position = dosing_position  # [m]
+        self.main_compression_thickness = main_compression_thickness  # [m]
+        self.turret_speed = turret_speed  # [rev/s]
+        self.feed_frame_speed = feed_frame_speed  # [rev/s]
+        self.bulk_density = bulk_density  # [kg/m**3]
+        self.precompression_thickness = precompression_thickness  # [m]
+        self._settings()
+
+        self.hopper_mass = None  # [kg]
+        self.elapsed_time = 0.0  # [s]
+        self._Inlet = None
+        self._Phases = None
+        self._solved = False
+
+    def _settings(self) -> Dict[str, Optional[float]]:
+        """Read the press settings after checking the two thicknesses.
+
+        Returns
+        -------
+        dict
+            The settings by name: ``dosing_position`` [m],
+            ``main_compression_thickness`` [m], ``turret_speed`` [rev/s],
+            ``feed_frame_speed`` [rev/s], ``bulk_density`` [kg/m**3] and
+            ``precompression_thickness`` [m], which is None without a
+            pre-compression stage.
+
+        Raises
+        ------
+        PharmaPyValueError
+            If ``precompression_thickness`` is below
+            ``main_compression_thickness``.
+        """
+        settings = {name: getattr(self, name) for name in SETTING_NAMES}
+        precompression = self.precompression_thickness  # [m]
+        if precompression is not None and \
+                precompression < settings['main_compression_thickness']:
+            raise PharmaPyValueError(
+                f"'precompression_thickness' ({precompression:g} m) is "
+                "below 'main_compression_thickness' "
+                f"({settings['main_compression_thickness']:g} m): the "
+                'main compression would then not compress the tablet '
+                'further.')
+
+        settings['precompression_thickness'] = precompression
+
+        return settings
+
+    @property
+    def tablet_mass(self) -> float:
+        """Mass of one tablet at the current settings [kg].
+
+        Raises
+        ------
+        PharmaPyValueError
+            If the settings are outside the ranges of ``filling``.
+        """
+        try:
+            efficacy = self.filling.efficacy(
+                self.feed_frame_speed / self.turret_speed,
+                self.dosing_position / self.tooling.die_diameter)  # [-]
+        except PharmaPyValueError as error:
+            raise PharmaPyValueError(
+                'TabletPress cannot fill its die of '
+                f'{self.tooling.die_diameter:g} m at a dosing position of '
+                f'{self.dosing_position:g} m with the feed frame at '
+                f'{self.feed_frame_speed:g} rev/s and the turret at '
+                f'{self.turret_speed:g} rev/s: {error}') from error
+
+        return float(efficacy * self.bulk_density
+                     * self.tooling.fill_volume(self.dosing_position))
+
+    @property
+    def production_rate(self) -> float:
+        """Mass of tablets made per unit of time at the settings [kg/s].
+
+        Raises
+        ------
+        PharmaPyValueError
+            As for ``tablet_mass``.
+        """
+        return self.tablet_mass * self.num_stations * self.turret_speed
+
+    def _check_powder(self, powder: SolidPhase, other: Optional[SolidPhase],
+                      role: str) -> None:
+        """Check a powder against what the press already holds.
+
+        Parameters
+        ----------
+        powder : SolidPhase
+            The inlet stream or the hopper charge being assigned.
+        other : SolidPhase or None
+            The hopper charge or the inlet stream assigned before, if any.
+        role : str
+            ``'inlet'`` or ``'hopper charge'``, for the error messages.
+
+        Raises
+        ------
+        PharmaPyValueError
+            If the species differ from those of the press.
+        PharmaPyNonImplementedError
+            If the powder carries a size distribution, or its temperature
+            or pressure differs from that of ``other``.
+        """
+        species = list(powder.name_species)
+        if self.hopper_mass is not None and species != self.name_species:
+            raise PharmaPyValueError(
+                f'The {role} must keep the species of the tablet press, '
+                f'{self.name_species}; got {species}.')
+        if hasattr(powder, 'distrib'):
+            raise PharmaPyNonImplementedError(
+                'TabletPress does not transport a particle size '
+                f'distribution: give a {role} without one.')
+        if other is not None and (powder.temp != other.temp
+                                  or powder.pres != other.pres):
+            raise PharmaPyNonImplementedError(
+                'TabletPress has no energy balance: the inlet and the '
+                'hopper charge must share one temperature and pressure; got '
+                f'{powder.temp:g} K, {powder.pres:g} Pa and '
+                f'{other.temp:g} K, {other.pres:g} Pa.')
+
+    @property
+    def Inlet(self) -> Optional[SolidStream]:
+        """Powder stream that feeds the hopper, or None."""
+        return self._Inlet
+
+    @Inlet.setter
+    def Inlet(self, inlet: SolidStream) -> None:
+        """Assign the powder stream that feeds the hopper.
+
+        Parameters
+        ----------
+        inlet : SolidStream
+            Powder stream with a mass flow [kg/s] of zero or more. The
+            outlet of a solved unit is read from the profiles it carries
+            instead of its final mass flow and composition.
+
+        Raises
+        ------
+        PharmaPyTypeError
+            If the inlet is not a ``SolidStream``.
+        PharmaPyValueError
+            If its mass flow is not finite or is negative, its species
+            differ from those of the press, or its profiles are malformed.
+        PharmaPyNonImplementedError
+            If the inlet carries a size distribution, or differs from the
+            hopper charge in temperature or pressure.
+
+        Notes
+        -----
+        The first assignment of ``Inlet`` or ``Phases`` fixes the species.
+        A later inlet keeps the hopper content, so that the feed can change
+        between solves.
+        """
+        if not isinstance(inlet, SolidStream):
+            raise PharmaPyTypeError(
+                "'Inlet' takes one SolidStream; got "
+                f'{type(inlet).__name__}.')
+
+        _require_finite('mass_flow of the inlet', inlet.mass_flow,
+                        strict=False)
+        charge = None if self._Phases is None else self._Phases[0]
+        self._check_powder(inlet, charge, 'inlet')
+        _species_flow_profile(inlet, len(inlet.name_species))
+
+        self._Inlet = inlet
+        if self.hopper_mass is None:
+            self.name_species = list(inlet.name_species)
+            self.hopper_mass = np.zeros(len(self.name_species))  # [kg]
+            self.nomenclature()
+
+    @property
+    def Phases(self) -> Optional[list]:
+        """Powder charged to the hopper, as a one-entry list, or None."""
+        return self._Phases
+
+    @Phases.setter
+    def Phases(self, phase: Union[SolidPhase, Sequence[SolidPhase]]) -> None:
+        """Charge the hopper with powder before the first solve.
+
+        Parameters
+        ----------
+        phase : SolidPhase or sequence of one SolidPhase
+            Powder with its mass [kg], positive, and mass fractions [-].
+
+        Raises
+        ------
+        PharmaPyTypeError
+            If ``phase`` is not one ``SolidPhase``. A ``SolidStream`` is
+            refused because its mass is a flow [kg/s].
+        PharmaPyValueError
+            If the powder mass is not finite and positive, or its species
+            differ from those of the press.
+        PharmaPyNonImplementedError
+            If the charge carries a size distribution, or differs from the
+            inlet in temperature or pressure.
+        PharmaPySpecificationError
+            If the press has already been solved: its hopper content is
+            then a result, which a charge would overwrite.
+
+        Notes
+        -----
+        Without a charge the hopper starts empty. ``hopper_mass`` becomes
+        the mass of the charge times its mass fractions; the press does not
+        change the phase object.
+        """
+        phases = list(phase) if isinstance(phase, (list, tuple)) else [phase]
+        is_charge = len(phases) == 1 and isinstance(
+            phases[0], SolidPhase) and not isinstance(phases[0], SolidStream)
+        if not is_charge:
+            received = ', '.join(type(item).__name__ for item in phases)
+            raise PharmaPyTypeError(
+                'TabletPress.Phases takes one SolidPhase, the powder '
+                f'charged to the hopper; got {received or "an empty list"}.')
+        if self._solved:
+            raise PharmaPySpecificationError(
+                'TabletPress has been solved: its hopper content '
+                f'({self.hopper_mass.sum():g} kg) is a result, and a charge '
+                'would overwrite it. Charge the hopper before the first '
+                'solve.')
+
+        charge = phases[0]
+        mass = _require_finite('mass of the hopper charge',
+                               charge.mass)  # [kg]
+        self._check_powder(charge, self._Inlet, 'hopper charge')
+
+        self._Phases = phases
+        self.name_species = list(charge.name_species)
+        self.hopper_mass = mass * _present_fractions(
+            np.asarray(charge.mass_frac, dtype=float))  # [kg]
+        self.nomenclature()
+
+    def nomenclature(self) -> None:
+        """Declare the states and the quantities derived from them.
+
+        Notes
+        -----
+        The differential states are the mass of each species in the hopper
+        [kg]. The powder level in the hopper [m], the mass flow [kg/s] and
+        mass fractions [-] of the tablets, the tablet mass [kg], the
+        relative density of the compact in the die [-], the main
+        compression force [N], the relative density of the ejected tablet
+        [-] and its tensile strength [Pa] are functions of them and of the
+        settings, as is the pre-compression force [N] when the press has a
+        ``precompression_thickness``.
+        """
+        species = self.name_species
+        self.states_di = {
+            'hopper_mass': {'type': 'diff', 'dim': len(species),
+                            'index': species, 'units': 'kg'}}
+        self.fstates_di = {
+            'hopper_level': {'type': 'alg', 'dim': 1, 'units': 'm'},
+            'mass_flow': {'type': 'alg', 'dim': 1, 'units': 'kg/s'},
+            'mass_frac': {'type': 'alg', 'dim': len(species),
+                          'index': species, 'units': ''},
+            'tablet_mass': {'type': 'alg', 'dim': 1, 'units': 'kg'},
+            'in_die_density': {'type': 'alg', 'dim': 1, 'units': ''},
+            'compression_force': {'type': 'alg', 'dim': 1, 'units': 'N'},
+            'tablet_density': {'type': 'alg', 'dim': 1, 'units': ''},
+            'tensile_strength': {'type': 'alg', 'dim': 1, 'units': 'Pa'}}
+        if self.precompression_thickness is not None:
+            self.fstates_di['precompression_force'] = {
+                'type': 'alg', 'dim': 1, 'units': 'N'}
+
+        self.name_states = list(self.states_di)
+        self.dim_states = [entry['dim'] for entry in self.states_di.values()]
+
+    def _feed_history(self) -> _FeedHistory:
+        """Read the feed of the inlet from the elapsed time on.
+
+        Returns
+        -------
+        _FeedHistory
+            Feed of each species [kg/s] and mass fed since the elapsed
+            time [kg], both as functions of time: the profiles of the
+            inlet if it carries them, otherwise its constant mass flow
+            times its mass fractions.
+
+        Raises
+        ------
+        PharmaPySpecificationError
+            If the profiles of the inlet start after the elapsed time.
+        PharmaPyValueError
+            If the profiles of the inlet are malformed.
+
+        Notes
+        -----
+        A species that the inlet stores at the zero sentinel of
+        ``PharmaPy.Phases`` is absent and feeds nothing, so that it needs
+        no solid density: see ``PharmaPy.Blenders._present_fractions``.
+        """
+        start_time = self.elapsed_time  # [s]
+        profile = _species_flow_profile(self._Inlet, len(self.name_species))
+        if profile is None:
+            feed = self._Inlet.mass_flow * _present_fractions(
+                np.asarray(self._Inlet.mass_frac, dtype=float))  # [kg/s]
+            return _FeedHistory(np.array([start_time]), feed[np.newaxis],
+                                start_time)
+
+        sample_times, species_flow = profile  # [s], [kg/s]
+        if sample_times[0] > start_time:
+            raise PharmaPySpecificationError(
+                f'The profiles of the inlet start at {sample_times[0]:g} s, '
+                f'after the elapsed time of the tablet press ({start_time:g} '
+                's), so its feed until then is unknown. Solve the tablet '
+                'press on the time axis of the unit that feeds it.')
+
+        return _FeedHistory(sample_times, species_flow, start_time)
+
+    @staticmethod
+    def _content_checks(history: _FeedHistory, start_time: float,
+                        final_time: float, production: float) -> np.ndarray:
+        """Find the times between which the hopper content is monotone.
+
+        Parameters
+        ----------
+        history : _FeedHistory
+            Feed of the solve.
+        start_time : float
+            Start of the solve [s].
+        final_time : float
+            End of the solve [s], after ``start_time``.
+        production : float
+            Mass flow of tablets [kg/s].
+
+        Returns
+        -------
+        numpy.ndarray
+            The start, the end, the samples of the feed between them and
+            the times at which the feed crosses the production [s],
+            increasing, shape (num_checks,).
+
+        Notes
+        -----
+        The feed is linear between its samples, so the content, which
+        changes at the feed less the production, turns only at a sample or
+        where the two are equal.
+        """
+        samples = history.sample_times  # [s]
+        inside = samples[(samples > start_time) & (samples < final_time)]
+        nodes = np.concatenate([[start_time], inside, [final_time]])  # [s]
+        excess = history(nodes)[0].sum(axis=-1) - production  # [kg/s]
+        turns = np.flatnonzero(excess[:-1] * excess[1:] < 0)
+        turn_times = nodes[turns] + (
+            excess[turns] / (excess[turns] - excess[turns + 1])
+            * (nodes[turns + 1] - nodes[turns]))  # [s]
+
+        return np.sort(np.concatenate([nodes, turn_times]))
+
+    def _tablets(self, hopper: np.ndarray, empty_frac: np.ndarray,
+                 empty_mass: float, tablet_mass: float,
+                 settings: Dict[str, Optional[float]]
+                 ) -> Dict[str, np.ndarray]:
+        """Evaluate the tablets that the press makes from the hopper.
+
+        Parameters
+        ----------
+        hopper : numpy.ndarray
+            Mass of each species in the hopper [kg], shape
+            (num_times, num_species).
+        empty_frac : numpy.ndarray
+            Mass fractions that the tablets take where the hopper is empty
+            [-], with the shape of ``hopper`` or shape (num_species,):
+            those of the feed, which then passes straight to the dies.
+        empty_mass : float
+            Hopper content at or below which the hopper counts as empty
+            [kg].
+        tablet_mass : float
+            Mass of one tablet [kg].
+        settings : dict
+            The settings, from ``_settings``.
+
+        Returns
+        -------
+        dict
+            By name and in this order: ``mass_frac`` [-] with the shape of
+            ``hopper``, and with shape (num_times,) ``in_die_density``
+            [-], ``compression_force`` [N], ``tablet_density`` [-],
+            ``tensile_strength`` [Pa] and, with a pre-compression
+            thickness, ``precompression_force`` [N].
+
+        Raises
+        ------
+        PharmaPyValueError
+            If the compact would be denser than its solid or than the
+            densest state of the compaction law.
+        """
+        total = hopper.sum(axis=-1, keepdims=True)  # [kg]
+        holds = total > empty_mass
+        mass_frac = np.where(holds, hopper / np.where(holds, total, 1.0),
+                             empty_frac)  # [-]
+        true_density = self._Inlet.getDensity(
+            mass_frac=mass_frac)  # [kg/m**3]
+        solid_volume = tablet_mass / true_density  # [m**3]
+        punch_area = self.tooling.punch_area  # [m**2]
+        thickness = settings['main_compression_thickness']  # [m]
+        in_die_density = solid_volume / self.tooling.compact_volume(
+            thickness)  # [-]
+        try:
+            pressure = self.compaction.pressure(in_die_density)  # [Pa]
+        except PharmaPyValueError as error:
+            raise PharmaPyValueError(
+                f'TabletPress cannot press a tablet of {tablet_mass:g} kg '
+                f'to a main compression thickness of {thickness:g} m: '
+                f'{error} Raise the thickness or lower the dosing position.'
+            ) from error
+
+        tablet_density = self.compaction.tablet_density(
+            in_die_density)  # [-]
+        tablets = {
+            'mass_frac': mass_frac, 'in_die_density': in_die_density,
+            'compression_force': pressure * punch_area,
+            'tablet_density': tablet_density,
+            'tensile_strength': self.compaction.tensile_strength(
+                tablet_density)}
+        precompression = settings['precompression_thickness']  # [m]
+        if precompression is not None:
+            # The compact is less dense here than at main compression, so
+            # the law that admitted that density admits this one.
+            tablets['precompression_force'] = punch_area * (
+                self.compaction.pressure(
+                    solid_volume
+                    / self.tooling.compact_volume(precompression)))  # [N]
+
+        return tablets
+
+    def unit_model(self, time: float, states: np.ndarray, feed: np.ndarray,
+                   production: float, empty_frac: np.ndarray,
+                   empty_mass: float = 0.0) -> np.ndarray:
+        """Evaluate the hopper balances.
+
+        Parameters
+        ----------
+        time : float
+            Time [s]. The model depends on it only through the feed.
+        states : numpy.ndarray
+            Mass of each species in the hopper [kg], shape (num_species,).
+        feed : numpy.ndarray
+            Feed of each species to the hopper at this time [kg/s], shape
+            (num_species,).
+        production : float
+            Mass flow of tablets [kg/s].
+        empty_frac : numpy.ndarray
+            Mass fractions of the tablets while the hopper is empty [-],
+            shape (num_species,).
+        empty_mass : float, optional
+            Hopper content at or below which the hopper counts as empty
+            [kg].
+
+        Returns
+        -------
+        numpy.ndarray
+            Rate of change of the hopper masses [kg/s], shape
+            (num_species,).
+        """
+        total = states.sum()  # [kg]
+        mass_frac = states / total if total > empty_mass else empty_frac
+
+        return feed - production * mass_frac
+
+    def solve_unit(self, runtime: Optional[float] = None,
+                   time_grid: Optional[Sequence[float]] = None,
+                   rtol: float = PRESS_RTOL, atol: float = SOLVER_ATOL
+                   ) -> Tuple[np.ndarray, np.ndarray]:
+        """Integrate the press from its current state.
+
+        Parameters
+        ----------
+        runtime : float, optional
+            Duration of the solve [s], zero or positive. The solver chooses
+            the reported times.
+        time_grid : sequence of float, optional
+            Times to report [s], strictly increasing, on the time axis of
+            the press, which starts at zero and continues over consecutive
+            solves. The solve runs from the elapsed time and ends at the
+            last one. Give ``runtime`` or ``time_grid``.
+        rtol : float, optional
+            Relative tolerance of the integrated states [-].
+        atol : float, optional
+            Absolute tolerance of the hopper masses [kg]. The default is
+            far below them, so the relative tolerance governs. A hopper
+            content at or below it counts as empty.
+
+        Returns
+        -------
+        time : numpy.ndarray
+            Reported times [s], shape (num_times,).
+        states : numpy.ndarray
+            Mass of each species in the hopper [kg], shape
+            (num_times, num_species).
+
+        Raises
+        ------
+        PharmaPySpecificationError
+            If no stream has been assigned to ``Inlet``, the profiles of
+            the inlet start after the elapsed time of the press, or the
+            hopper is empty and the inlet carries no flow during the solve,
+            so that there is nothing to press.
+        PharmaPyValueError
+            If the time arguments or the tolerances are invalid, the
+            pre-compression thickness is below the main compression one,
+            the settings are outside the ranges of the filling efficacy,
+            the profiles of the inlet are malformed, the hopper is empty
+            at the start with a feed below the production, runs empty or
+            fills above its height before the end time, or the compact
+            would be denser than the compaction law admits.
+        RuntimeError
+            If the solver fails.
+
+        Notes
+        -----
+        The final hopper content and time become the initial conditions of
+        the next call, so that a setting or the inlet can be reassigned
+        between two solves. Every refusal and a solver failure raise before
+        anything is published, so the press is left as it was. A zero
+        duration reports the current state without integrating.
+
+        The press and the unit that feeds it share one time axis: an inlet
+        with profiles is read at the times of the press, and after its last
+        sample it keeps that sample.
+
+        The hopper content is the content at the start plus the powder fed
+        less the tablets made, both known without integration error, so
+        the times at which the hopper runs empty or fills up do not depend
+        on the solver; a content within ``atol`` plus ``rtol`` times the
+        tablets made of either limit does not count as past it, and a
+        content below zero within that margin starts the next solve as
+        zero. The solver integrates the hopper masses less the mass fed,
+        which change only with the tablets made, and its relative
+        tolerance applies to the larger of the hopper content and the
+        tablets made in the solve. While the hopper is empty the tablets
+        take the composition of the feed at that time.
+        """
+        if self._Inlet is None:
+            raise PharmaPySpecificationError(
+                'TabletPress has no feed: assign a SolidStream to '
+                "'Inlet' before solving.")
+
+        report_times, final_time = _resolve_solve_times(
+            self.elapsed_time, runtime, time_grid, 'tablet press')
+        rtol = _require_finite('rtol', rtol)  # [-]
+        atol = _require_finite('atol', atol)  # [kg]
+        settings = self._settings()
+        tablet_mass = self.tablet_mass  # [kg]
+        production = (tablet_mass * self.num_stations
+                      * settings['turret_speed'])  # [kg/s]
+
+        start_time = self.elapsed_time  # [s]
+        history = self._feed_history()
+        feed_start = history(start_time)[0]  # [kg/s]
+        fed_total = history(final_time)[1]  # [kg]
+        # A hopper that has passed its feed on keeps a content within the
+        # tolerances of that solve, of either sign. It starts from zero
+        # here, so that a shortfall that counted as nothing does not empty
+        # the hopper later.
+        start_mass = max(self.hopper_mass.sum(), 0.0)  # [kg]
+        hopper_empty = start_mass <= atol
+        if hopper_empty and not np.any(feed_start) \
+                and not np.any(fed_total):
+            raise PharmaPySpecificationError(
+                'TabletPress is empty and its inlet carries no flow: there '
+                'is nothing to press.')
+
+        # A production within the relative tolerance of the feed counts
+        # as balanced, here and in the check of the hopper content below.
+        if hopper_empty and production > feed_start.sum() * (1.0 + rtol):
+            raise PharmaPyValueError(
+                'The hopper is empty and the press would draw '
+                f'{production:g} kg/s, more than the feed of '
+                f'{feed_start.sum():g} kg/s at {start_time:g} s. Charge the '
+                'hopper, raise the feed, or lower the turret speed or the '
+                'dosing position.')
+
+        capacity = np.inf if self.hopper_height is None else (
+            settings['bulk_density'] * self.hopper_area
+            * self.hopper_height)  # [kg]
+        if start_mass > capacity + atol:
+            raise PharmaPyValueError(
+                f'The hopper holds {start_mass:g} kg at {start_time:g} s, '
+                f'more than the {capacity:g} kg that its height of '
+                f'{self.hopper_height:g} m takes at a bulk density of '
+                f"{settings['bulk_density']:g} kg/m**3.")
+
+        def content(time: Union[float, np.ndarray]
+                    ) -> Union[float, np.ndarray]:
+            """Evaluate the hopper content during the solve.
+
+            Parameters
+            ----------
+            time : float or numpy.ndarray
+                Times [s], a scalar or shape (num_times,).
+
+            Returns
+            -------
+            float or numpy.ndarray
+                Mass of powder in the hopper [kg], with the shape of
+                ``time``: the content at the start plus the powder fed
+                less the tablets made.
+            """
+            return (start_mass + history(time)[1].sum(axis=-1)
+                    - production * (time - start_time))
+
+        # An instant at which the hopper is empty and nothing is fed has
+        # no composition, and reports that of a powder of this solve. One
+        # of the three holds powder, or the solve was refused above.
+        reference = fed_total if fed_total.sum() > 0 else \
+            feed_start if feed_start.sum() > 0 else self.hopper_mass
+        unfed_frac = reference / reference.sum()  # [-]
+        if final_time == start_time:
+            time = np.array([final_time])  # [s]
+            states = self.hopper_mass[np.newaxis].copy()
+        else:
+            checks = self._content_checks(history, start_time, final_time,
+                                          production)  # [s]
+
+            def slack(time: Union[float, np.ndarray]
+                      ) -> Union[float, np.ndarray]:
+                """Evaluate the content that the tolerances cannot tell.
+
+                Parameters
+                ----------
+                time : float or numpy.ndarray
+                    Times [s], a scalar or shape (num_times,).
+
+                Returns
+                -------
+                float or numpy.ndarray
+                    The absolute tolerance plus the relative tolerance of
+                    the tablets made since the start [kg], with the shape
+                    of ``time``.
+                """
+                return atol + rtol * production * (time - start_time)
+
+            emptying_time = _first_crossing(
+                lambda time: content(time) + slack(time), checks)
+            if emptying_time is not None:
+                raise PharmaPyValueError(
+                    f'The hopper runs empty at {emptying_time:g} s, before '
+                    f'the end of the solve at {final_time:g} s: the press '
+                    f'draws {production:g} kg/s, more than the feed. Charge '
+                    'the hopper, raise the feed, or lower the turret speed '
+                    'or the dosing position.')
+
+            overflow_time = _first_crossing(
+                lambda time: capacity + slack(time) - content(time), checks)
+            if overflow_time is not None:
+                raise PharmaPyValueError(
+                    f'The hopper fills above its height of '
+                    f'{self.hopper_height:g} m at {overflow_time:g} s, '
+                    f'before the end of the solve at {final_time:g} s: the '
+                    f'press draws {production:g} kg/s, less than the feed. '
+                    'Lower the feed, or raise the turret speed or the '
+                    'dosing position.')
+
+            def unfed_model(time: float, unfed_states: np.ndarray
+                            ) -> np.ndarray:
+                """Evaluate the balances without the powder that is fed.
+
+                Parameters
+                ----------
+                time : float
+                    Time [s].
+                unfed_states : numpy.ndarray
+                    Hopper masses less the mass fed since the start of the
+                    solve [kg], shape (num_species,).
+
+                Returns
+                -------
+                numpy.ndarray
+                    Rates of ``unit_model`` less the feed [kg/s]: the
+                    tablets made.
+                """
+                feed, fed_mass = history(time)  # [kg/s], [kg]
+                rate = self.unit_model(
+                    time, unfed_states + fed_mass, feed, production,
+                    RollerCompactor._passed_fractions(feed, unfed_frac),
+                    atol)
+
+                return rate - feed
+
+            solution = solve_ivp(
+                unfed_model, (start_time, final_time), self.hopper_mass,
+                method=SOLVER_METHOD, t_eval=report_times, rtol=rtol,
+                atol=atol)
+            if solution.status != 0:
+                raise RuntimeError(
+                    'The tablet press integration failed: '
+                    + solution.message)
+
+            time = solution.t  # [s]
+            states = solution.y.T + history(time)[1]
+
+        empty_frac = RollerCompactor._passed_fractions(
+            history(time)[0], unfed_frac)
+        tablets = self._tablets(states, empty_frac, atol, tablet_mass,
+                                settings)
+        self.retrieve_results(time, states, tablets, tablet_mass,
+                              production, settings['bulk_density'])
+
+        return time, states
+
+    def retrieve_results(self, time: np.ndarray, states: np.ndarray,
+                         tablets: Dict[str, np.ndarray], tablet_mass: float,
+                         production: float, bulk_density: float) -> None:
+        """Publish the profiles, the final state and the tablet stream.
+
+        Parameters
+        ----------
+        time : numpy.ndarray
+            Reported times [s], shape (num_times,).
+        states : numpy.ndarray
+            Mass of each species in the hopper [kg], shape
+            (num_times, num_species).
+        tablets : dict
+            Composition and properties of the tablets, from ``_tablets``.
+        tablet_mass : float
+            Mass of one tablet during the solve [kg].
+        production : float
+            Mass flow of tablets during the solve [kg/s].
+        bulk_density : float
+            Bulk density of the hopper powder during the solve [kg/m**3].
+
+        Notes
+        -----
+        ``result`` holds ``time`` [s], ``hopper_mass`` [kg] with shape
+        (num_times, num_species), ``hopper_level`` [m], and of the tablets
+        the ``mass_flow`` [kg/s], the ``mass_frac`` [-] with shape
+        (num_times, num_species), the ``tablet_mass`` [kg], the relative
+        density in the die ``in_die_density`` [-], the
+        ``compression_force`` [N], the relative density after ejection
+        ``tablet_density`` [-], the ``tensile_strength`` [Pa] and, with a
+        pre-compression thickness, the ``precompression_force`` [N].
+        ``Outlet`` is a ``SolidStream`` with the mass flow of tablets, the
+        final mass fractions and the temperature and pressure of the
+        inlet. Its ``tablet_mass``, ``tablet_density`` and
+        ``tensile_strength`` attributes are the final values. It also
+        carries the profiles of this solve, see
+        ``PharmaPy.Feeders._attach_outlet_profile``, with every other
+        quantity of the tablets under its name.
+        """
+        num_times = len(time)
+        profiles = {
+            'time': time, 'hopper_mass': states,
+            'hopper_level': (states.sum(axis=1)
+                             / (bulk_density * self.hopper_area)),
+            'mass_flow': np.full(num_times, production),
+            'mass_frac': tablets['mass_frac'],
+            'tablet_mass': np.full(num_times, tablet_mass)}
+        profiles.update({name: values for name, values in tablets.items()
+                         if name != 'mass_frac'})
+
+        self.nomenclature()
+        self.result = DynamicResult(self.states_di, self.fstates_di,
+                                    **profiles)
+        self.outputs = profiles
+
+        self.hopper_mass = states[-1].copy()  # [kg]
+        self.elapsed_time = float(time[-1])  # [s]
+        self._solved = True
+
+        inlet = self._Inlet
+        self.Outlet = SolidStream(
+            inlet.path_data, temp=inlet.temp, pres=inlet.pres,
+            mass_flow=production, mass_frac=profiles['mass_frac'][-1].copy(),
+            temp_ref=inlet.temp_ref)
+        if not hasattr(self.Outlet, 'vol'):
+            # A stream built from its composition gains a volume flow with
+            # its mass flow.
+            self.Outlet.updatePhase(mass_flow=production)
+
+        self.Outlet.tablet_mass = tablet_mass  # [kg]
+        self.Outlet.tablet_density = float(
+            profiles['tablet_density'][-1])  # [-]
+        self.Outlet.tensile_strength = float(
+            profiles['tensile_strength'][-1])  # [Pa]
+        _attach_outlet_profile(self.Outlet, time, profiles['mass_flow'],
+                               profiles['mass_frac'])
+        for name, values in profiles.items():
+            if name not in ('time', 'hopper_mass', 'hopper_level',
+                            'mass_flow', 'mass_frac'):
+                self.Outlet.y_upstream[name] = values.copy()
