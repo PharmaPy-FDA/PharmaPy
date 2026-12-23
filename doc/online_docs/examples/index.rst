@@ -15,5 +15,6 @@ Examples
    continuous_blender
    roller_compactor
    ribbon_mill
+   tablet_press
    PFR_Batch_solved
    PharmaPy_guide
