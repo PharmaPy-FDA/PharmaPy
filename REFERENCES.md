@@ -168,6 +168,31 @@ This file gathers literature cited by PharmaPy source, tests, and documentation.
   Tables 1 and E.8, press, powder and settings of the `TabletPress` examples
   and tests.
 
+## Tablet Quality
+
+- Hilden, J.; Schrad, M.; Kuehne-Willmore, J.; Sloan, J. (2012). A
+  first-principles model for prediction of product dose uniformity based on
+  drug substance particle size distribution. Journal of Pharmaceutical
+  Sciences, 101(7), 2364-2371. DOI: https://doi.org/10.1002/jps.23130.
+  Eqs. 7 and 11 to 13, D[6,3] and mean particle mass of
+  `ParticlePopulation`; Eq. 17, `ContentUniformity`; Eq. 18, lognormal
+  sizes; Example 1, Table 1 and the text on a bidisperse powder, published
+  values of the tests and examples.
+- Rohrs, B. R.; Amidon, G. E.; Meury, R. H.; Secreast, P. J.; King, H. M.;
+  Skoug, C. J. (2006). Particle size limits to meet USP content uniformity
+  criteria for tablets and capsules. Journal of Pharmaceutical Sciences,
+  95(5), 1049-1059. DOI: https://doi.org/10.1002/jps.20587. Appendix I, the
+  equation of Johnson (1972, Pharm. Acta Helv. 47, 546-559, as cited there)
+  behind `ContentUniformity`; section "Number of Particles Described by
+  Poisson Distribution", excipient load; Tables 1 and 2, USP 28 criteria of
+  the `ContentUniformity` example.
+- Shahab, M.; Matsunami, K.; Nagy, Z. K.; Reklaitis, G. V. (2026). PharmaPy 2.0:
+  Dynamic process modeling and analysis of end-to-end continuous pharmaceutical
+  manufacturing. Computers and Chemical Engineering, 209, 109593.
+  DOI: https://doi.org/10.1016/j.compchemeng.2026.109593. Eq. 5,
+  `ContentUniformity`; Table 1, densities of the `ContentUniformity` examples
+  and tests; Table 2, limit of the content uniformity.
+
 ## Numerical Linear Algebra
 
 - Golub, G. H.; Van Loan, C. F. (2013). Matrix Computations, 4th ed. Johns
