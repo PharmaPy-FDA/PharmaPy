@@ -5,14 +5,19 @@ and from the particles of the powders in them.
 """
 
 import math
-from typing import Sequence, Tuple, Union
+from typing import Dict, Sequence, Tuple, Union
 
 import numpy as np
 
-from PharmaPy.Errors import PharmaPyValueError
+from PharmaPy.Errors import (PharmaPySpecificationError, PharmaPyTypeError,
+                             PharmaPyValueError)
 from PharmaPy.Feeders import _require_finite
+from PharmaPy.Phases import SolidPhase
 from PharmaPy.RollerCompactors import _require_values
+from PharmaPy.TabletPresses import TabletPress
 
+# [m/um], exact. The size grid of a ``SolidPhase`` is in micrometres.
+METRE_PER_MICROMETRE = 1.0e-6
 # [-], volume of a sphere over the cube of its diameter. It is the default
 # shape factor because laser diffraction, the usual measurement of the
 # sizes of a powder, reports the diameter of a sphere: "Model Assumptions"
@@ -241,6 +246,85 @@ class ParticlePopulation:
         return cls(middle * math.exp(1.5 * math.log(width) ** 2),
                    particle_density, shape_factor)
 
+    @classmethod
+    def from_solid_phase(cls, solid: SolidPhase) -> 'ParticlePopulation':
+        """Describe the particles of a solid phase by its distribution.
+
+        The sizes are the grid of the phase, the fractions of the volume
+        follow from its number distribution with
+        ``SolidPhase.convert_distribution``, the density is the solid
+        density of the phase and the shape factor is its ``kv``.
+
+        Parameters
+        ----------
+        solid : PharmaPy.Phases.SolidPhase
+            Solid phase with a size grid ``x_distrib`` [um] and a number
+            distribution ``distrib`` [#/um] on it, such as the crystals
+            that leave a crystallizer.
+
+        Returns
+        -------
+        ParticlePopulation
+            The particles of the phase, with their D[6,3] [m], their
+            density [kg/m**3] and their shape factor [-].
+
+        Raises
+        ------
+        PharmaPyTypeError
+            If ``solid`` is not a ``SolidPhase``.
+        PharmaPySpecificationError
+            If the phase has no size distribution, as a phase that is
+            described by its moments or by its mass alone.
+        PharmaPyValueError
+            If the number distribution has a negative value or is zero at
+            every size.
+
+        Notes
+        -----
+        The particles are taken to be the phase as a whole; a phase of
+        several species is treated as particles of their mixture.
+
+        A negative number density is refused, not set to zero: whether it
+        is the undershoot of a solver or a defect of the distribution is
+        for the user to decide, and ``from_distribution`` takes the sizes
+        and fractions that follow from that decision.
+
+        A phase that is described by seven or more moments has a D[6,3]
+        of ``(moments[6] / moments[3]) ** (1 / 3)`` [m], which the
+        constructor takes.
+        """
+        if not isinstance(solid, SolidPhase):
+            raise PharmaPyTypeError(
+                "'solid' must be a PharmaPy SolidPhase; got "
+                f'{type(solid).__name__}.')
+
+        grid = getattr(solid, 'x_distrib', None)
+        numbers = getattr(solid, 'distrib', None)
+        if grid is None or numbers is None:
+            raise PharmaPySpecificationError(
+                'The solid phase has no size distribution: it needs both '
+                "'x_distrib' and 'distrib'. Give the D[6,3] of a phase "
+                'that is described otherwise to ParticlePopulation.')
+
+        numbers = np.asarray(numbers, dtype=float)  # [#/um]
+        if np.any(numbers < 0):
+            raise PharmaPyValueError(
+                'The number distribution of the solid phase has negative '
+                f'values, down to {numbers.min():g} against a largest '
+                f'value of {numbers.max():g} #/um. Correct the '
+                'distribution and give its sizes and volume fractions to '
+                'ParticlePopulation.from_distribution.')
+        if not np.any(numbers > 0):
+            raise PharmaPyValueError(
+                'The solid phase holds no particles: its number '
+                'distribution is zero at every size.')
+
+        sizes = np.asarray(grid, dtype=float) * METRE_PER_MICROMETRE  # [m]
+        fractions = solid.convert_distribution(num_distr=numbers)  # [-]
+
+        return cls.from_distribution(sizes, fractions,
+                                     float(solid.getDensity()), solid.kv)
+
     @property
     def mean_particle_mass(self) -> float:
         """Mean of the masses of the particles weighted by mass [kg]."""
@@ -442,3 +526,67 @@ class ContentUniformity:
         mass, fraction = self._tablets(tablet_mass, api_fraction)
 
         return fraction * mass / self.api_particle_mass
+
+    def tablet_profile(self, press: TabletPress, api: str
+                       ) -> Dict[str, np.ndarray]:
+        """Evaluate the variation of the dose of the tablets of a press.
+
+        Parameters
+        ----------
+        press : PharmaPy.TabletPresses.TabletPress
+            Solved press. Its ``result`` holds the mass of a tablet [kg]
+            and the mass fractions of the tablets [-] at the times of its
+            last solve [s].
+        api : str
+            Name of the species of the press that is the API.
+
+        Returns
+        -------
+        dict of str to numpy.ndarray
+            Four arrays of shape (num_times,): ``time`` [s]; ``dose``,
+            the API mass of a tablet [kg]; ``coefficient_of_variation``,
+            the standard deviation of the dose over the dose [-]; and
+            ``effective_particles``, the number of API particles that a
+            dose amounts to [-].
+
+        Raises
+        ------
+        PharmaPyTypeError
+            If ``press`` is not a ``TabletPress``.
+        PharmaPySpecificationError
+            If the press has not been solved.
+        PharmaPyValueError
+            If ``api`` is not a species of the press.
+
+        Notes
+        -----
+        The variation at a time is that among tablets pressed at that
+        time. A composition that changes along the profile adds to the
+        variation among the tablets of a batch, and is not part of it.
+        """
+        if not isinstance(press, TabletPress):
+            raise PharmaPyTypeError(
+                "'press' must be a PharmaPy TabletPress; got "
+                f'{type(press).__name__}.')
+
+        result = getattr(press, 'result', None)
+        if result is None:
+            raise PharmaPySpecificationError(
+                'The press has no tablets yet: solve it before asking for '
+                'the content uniformity of its tablets.')
+        if api not in press.name_species:
+            raise PharmaPyValueError(
+                f"'api' must be one of the species of the press, "
+                f'{press.name_species}; got {api!r}.')
+
+        tablet_mass = np.array(result.tablet_mass, dtype=float)  # [kg]
+        api_fraction = np.array(
+            result.mass_frac, dtype=float)[:, press.name_species.index(api)]
+
+        return {
+            'time': np.array(result.time, dtype=float),
+            'dose': api_fraction * tablet_mass,
+            'coefficient_of_variation': self.coefficient_of_variation(
+                tablet_mass, api_fraction),
+            'effective_particles': self.effective_particles(tablet_mass,
+                                                            api_fraction)}
