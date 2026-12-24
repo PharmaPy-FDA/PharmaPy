@@ -58,6 +58,23 @@ This file gathers literature cited by PharmaPy source, tests, and documentation.
   depolymerisation. Journal of Physics A, 18, 3027-3037.
   DOI: https://doi.org/10.1088/0305-4470/18/15/026.
 
+## Powder Feeding
+
+- Shahab, M.; Matsunami, K.; Nagy, Z. K.; Reklaitis, G. V. (2026). PharmaPy 2.0:
+  Dynamic process modeling and analysis of end-to-end continuous pharmaceutical
+  manufacturing. Computers and Chemical Engineering, 209, 109593.
+  DOI: https://doi.org/10.1016/j.compchemeng.2026.109593. Appendix A, feeder
+  parameters of `LossInWeightFeeder` examples and tests.
+- Tian, G.; Koolivand, A.; Arden, N. S.; Lee, S.; O'Connor, T. F. (2019). Quality
+  risk assessment and mitigation of pharmaceutical continuous manufacturing
+  using flowsheet modeling approach. Computers and Chemical Engineering, 129,
+  106508. DOI: https://doi.org/10.1016/j.compchemeng.2019.06.033. Eqs. 2 to 4,
+  `FeedFactor.from_vertical_stress`.
+- Wang, Z.; Escotet-Espinoza, M. S.; Ierapetritou, M. (2017). Process analysis
+  and optimization of continuous pharmaceutical manufacturing using flowsheet
+  models. Computers and Chemical Engineering, 107, 77-91.
+  DOI: https://doi.org/10.1016/j.compchemeng.2017.02.030. Eq. 3, `FeedFactor`.
+
 ## Numerical Linear Algebra
 
 - Golub, G. H.; Van Loan, C. F. (2013). Matrix Computations, 4th ed. Johns

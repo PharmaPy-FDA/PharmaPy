@@ -1,6 +1,7 @@
 {"special": {"Mixer": ["Inlets"], "DynamicCollector": ["Inlet"],
              "IsothermalFlash": ["Inlet"], "AdiabaticFlash": ["Inlet"],
-             "ContinuousExtractor": ["Inlet"]},
+             "ContinuousExtractor": ["Inlet"],
+             "LossInWeightFeeder": ["Phases"]},
  "Continuous": ["Phases", "Inlet"],
  "Semibatch": ["Phases", "Inlet"],
  "Batch": ["Phases"],
