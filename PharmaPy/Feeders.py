@@ -32,6 +32,13 @@ SOLVER_RTOL = 1e-8
 # the integral term [rev/s]. Design choice: far below the hopper masses and
 # screw speeds of a feeder, so that the relative tolerance governs.
 SOLVER_ATOL = 1e-10
+# [-], relative mismatch allowed between the mass of a charge and the mass its
+# size distribution or moments describe. Design choice: a consistent phase
+# agrees to round-off, so this leaves room for moments typed with seven
+# digits, and it bounds the error passed on to the outlet flow.
+POPULATION_RTOL = 1e-6
+# [-], order of the moment that gives the particle volume.
+VOLUME_MOMENT = 3
 
 
 def _require_finite(name: str, value: float, lower: float = 0.0,
@@ -73,6 +80,69 @@ def _require_finite(name: str, value: float, lower: float = 0.0,
             f'got {value!r}.')
 
     return number
+
+
+def _check_population(powder: SolidPhase) -> None:
+    """Check that a powder's size distribution describes its mass.
+
+    Parameters
+    ----------
+    powder : SolidPhase
+        Powder with its mass [kg]. Without a size distribution [#/um] and
+        moments [m**n] there is nothing to check.
+
+    Raises
+    ------
+    PharmaPyValueError
+        If the moments stop short of the third, the distribution has no size
+        grid of its shape, the moments are not those of the distribution, or
+        the mass of the population differs from the mass of the powder.
+
+    Notes
+    -----
+    A population of number density [#/um] or moments ``mu_n`` [m**n] weighs
+    ``rho_solid * kv * mu_3`` [kg]. ``SolidPhase`` keeps a distribution given
+    together with moments as it is, so bin weights [-] can stand where a
+    number density belongs.
+    """
+    distrib = getattr(powder, 'distrib', None)  # [#/um]
+    moments = getattr(powder, 'moments', None)  # [m**n]
+    if distrib is None and moments is None:
+        return
+
+    if np.ndim(moments) != 1 or len(moments) <= VOLUME_MOMENT:
+        raise PharmaPyValueError(
+            'The moments of the hopper charge must be a one-dimensional '
+            'sequence from order zero to at least order three, which gives '
+            f'the powder volume; got the shape {np.shape(moments)}.')
+
+    if distrib is not None:
+        sizes = getattr(powder, 'x_distrib', None)  # [um]
+        if np.ndim(distrib) != 1 or np.shape(sizes) != np.shape(distrib):
+            raise PharmaPyValueError(
+                'The size distribution of the hopper charge needs a size '
+                f"grid 'x_distrib' of its shape {np.shape(distrib)}; got "
+                f'{np.shape(sizes) if sizes is not None else None}.')
+
+        of_distrib = powder.getMoments(
+            mom_num=np.arange(len(moments)))  # [m**n]
+        if not np.allclose(of_distrib, moments, rtol=POPULATION_RTOL,
+                           atol=0.0):
+            raise PharmaPyValueError(
+                "The 'moments' and 'distrib' of the hopper charge describe "
+                'different populations. SolidPhase does not convert bin '
+                "weights that are given together with moments: give 'distrib' "
+                "and 'x_distrib', or 'moments', but not both.")
+
+    population_mass = (powder.getDensity() * powder.kv
+                       * moments[VOLUME_MOMENT])  # [kg]
+    if not np.isclose(population_mass, powder.mass, rtol=POPULATION_RTOL,
+                      atol=0.0):
+        raise PharmaPyValueError(
+            'The size distribution or moments of the hopper charge describe '
+            f'{population_mass:g} kg of powder, but its mass is '
+            f'{powder.mass:g} kg. Build the SolidPhase without a mass, so '
+            'that the population sets it, or from bin weights and the mass.')
 
 
 class FeedFactor:
@@ -226,7 +296,7 @@ class LossInWeightFeeder:
     delivers ``feed_factor(W) * screw_speed``, and a proportional-integral
     controller on the delivered mass flow sets the screw speed::
 
-        u = (Kp * F_set + I) / (1 + Kp * ff(W))
+        u = max(0, (Kp * F_set + I) / (1 + Kp * ff(W)))
         F = ff(W) * u
         dW/dt = F_refill - F
         dI/dt = Ki * (F_set - F)
@@ -234,7 +304,16 @@ class LossInWeightFeeder:
     with ``W`` the hopper mass [kg], ``I`` the integral term of the
     controller [rev/s], ``u`` the screw speed [rev/s], ``F`` the delivered
     mass flow [kg/s] and ``ff`` the feed factor [kg/rev]. The first line is
-    the solution of the control law ``u = Kp * (F_set - ff * u) + I``.
+    the solution of the control law ``u = Kp * (F_set - ff * u) + I`` for a
+    screw that only turns forward.
+
+    The control law asks for a negative speed only after a setpoint cut
+    between solves, when the proportional term no longer outweighs a
+    negative integral term. The screw then stands still, and the next solve
+    starts with the integral term raised to ``-Kp * F_set``, the value for
+    zero speed. The flow therefore rises from zero with the first-order
+    response in the Notes as soon as the setpoint asks for powder, instead
+    of waiting for the integral term to recover.
 
     With a refill, powder enters at the constant ``refill_mass_flow`` from
     the time the hopper mass falls to ``refill_start_mass`` until it rises
@@ -252,9 +331,10 @@ class LossInWeightFeeder:
     Assumptions: the controller sees the delivered mass flow without noise
     or delay, during a refill too unless the screw speed is held; the screw
     follows the commanded speed at once; the screw speed is not limited;
-    control resumes after a hold without a step in the screw speed; the
-    refill is the powder of the charge; and the powder leaves with the
-    composition, temperature and size distribution of the charge.
+    control resumes after a hold without a step in the screw speed, and
+    after a stop from rest; the refill is the powder of the charge; and the
+    powder leaves with the composition, temperature and size distribution of
+    the charge.
 
     Parameters
     ----------
@@ -417,7 +497,10 @@ class LossInWeightFeeder:
 
         ``SimulationExec`` accounts it as a raw material. It has the
         composition, temperature and pressure of the charge, and is None
-        until a refill has added powder.
+        until a refill has added powder. If the hopper was recharged between
+        refills, the three are averaged over the powders that the refills
+        added, weighted by mass, so that the species amounts [kg] stay those
+        that entered.
         """
         return self._refill_powder
 
@@ -462,13 +545,21 @@ class LossInWeightFeeder:
             If ``phase`` is not one ``SolidPhase``. A ``SolidStream`` is
             refused because its mass is a flow [kg/s].
         PharmaPyValueError
-            If the powder mass is not finite and positive.
+            If the powder mass is not finite and positive, a size
+            distribution or moments do not describe that mass (see
+            ``_check_population``), or the species are not those of the
+            powder that earlier refills added.
 
         Notes
         -----
+        A refused charge leaves the feeder as it was.
+
         A deep copy of the charge is kept as ``__original_phase__``, the
         initial holdup that ``SimulationExec.get_holdup`` reports as a raw
         material; its volume [m**3] is the mass over the solid density.
+        A recharge replaces the content of the hopper and this copy, so the
+        raw material table then reports the new charge and no longer the one
+        before it. The powder that refills have added stays in ``Inlet``.
         """
         phases = list(phase) if isinstance(phase, (list, tuple)) else [phase]
 
@@ -481,15 +572,25 @@ class LossInWeightFeeder:
                 f'charged to the hopper; got {received or "an empty list"}.')
 
         _require_finite('mass of the hopper charge', phases[0].mass)  # [kg]
+        _check_population(phases[0])
 
-        self._Phases = phases
-        classify_phases(self)
+        refilled = self._refill_powder
+        if refilled is not None and (list(phases[0].name_species)
+                                     != list(refilled.name_species)):
+            raise PharmaPyValueError(
+                'The species of the hopper charge, '
+                f'{list(phases[0].name_species)}, differ from those of the '
+                f'powder that refills have added, '
+                f'{list(refilled.name_species)}. Use a new feeder.')
 
         charge = deepcopy(phases[0])
         if not hasattr(charge, 'vol'):
             # A phase built from its composition gains a volume with its
             # mass, which the raw material table reads.
             charge.updatePhase(mass=charge.mass)
+
+        self._Phases = phases
+        classify_phases(self)
         self.__original_phase__ = charge
 
     def nomenclature(self) -> None:
@@ -541,16 +642,18 @@ class LossInWeightFeeder:
         feed_factor : float or numpy.ndarray
             Feed factor [kg/rev], with the shape of ``mass``.
         screw_speed : float or numpy.ndarray
-            Screw speed [rev/s], with the shape of ``mass``.
+            Screw speed [rev/s], zero or positive, with the shape of
+            ``mass``.
         mass_flow : float or numpy.ndarray
             Delivered mass flow [kg/s], with the shape of ``mass``.
         """
         feed_factor = self.feed_factor(mass)  # [kg/rev]
 
         # Solution of u = Kp * (F_set - ff * u) + I for the screw speed u.
-        screw_speed = (
+        # The screw only turns forward: it cannot take powder back.
+        screw_speed = np.maximum(0.0, (
             self.proportional_gain * self.mass_flow_setpoint + integral_term
-            ) / (1.0 + self.proportional_gain * feed_factor)  # [rev/s]
+            ) / (1.0 + self.proportional_gain * feed_factor))  # [rev/s]
         mass_flow = feed_factor * screw_speed  # [kg/s]
 
         return feed_factor, screw_speed, mass_flow
@@ -805,7 +908,9 @@ class LossInWeightFeeder:
         -----
         The final states, the time, whether a refill is running and the
         screw speed it holds become the initial conditions of the next call,
-        so a held screw speed outlasts a change of the setpoint. Invalid
+        so a held screw speed outlasts a change of the setpoint. An integral
+        term for which the controller would turn the screw backwards is
+        raised to the value for zero speed first. Invalid
         arguments, an empty hopper and a solver failure raise before
         anything is published, so the feeder is left as it was. A zero
         duration reports the current state without integrating.
@@ -833,6 +938,13 @@ class LossInWeightFeeder:
         if held is not None:
             segment_states[1] = self._tracking_integral(
                 segment_states[0], held)  # [rev/s]
+        else:
+            # Only a setpoint cut can leave the commanded speed negative:
+            # at zero speed dI/dt = Ki * F_set >= 0, so it does not turn
+            # negative within a solve.
+            at_rest = self._tracking_integral(segment_states[0],
+                                              0.0)  # [rev/s]
+            segment_states[1] = max(segment_states[1], at_rest)
 
         if final_time == segment_start:
             times = [np.array([segment_start])]  # [s]
@@ -919,7 +1031,10 @@ class LossInWeightFeeder:
         flow [m**3/s] is the mass flow over the solid density. A size
         distribution of the charge [#/um] is scaled to the mass left in the
         hopper and carried to the outlet as a number rate [#/um/s] with the
-        same shape. ``Inlet`` becomes the powder that refills have added.
+        same shape. The moments [m**n] of a charge without a distribution
+        are scaled in the same way, and the outlet carries them as moment
+        rates [m**n/s]. ``Inlet`` becomes the powder that refills have
+        added.
         """
         mass = states[:, 0]  # [kg]
         integral_term = states[:, 1]  # [rev/s]
@@ -932,48 +1047,93 @@ class LossInWeightFeeder:
                     'refilled_mass': refilled_mass,
                     'feed_factor': feed_factor, 'screw_speed': screw_speed,
                     'mass_flow': mass_flow}
-        self.result = DynamicResult(self.states_di, self.fstates_di,
-                                    **profiles)
-        self.outputs = profiles
 
         powder = self.Solid_1
         final_mass = float(mass[-1])  # [kg]
         final_flow = float(mass_flow[-1])  # [kg/s]
-        size_distribution = {}
-        if hasattr(powder, 'distrib'):
-            # The number density [#/um] scales with the mass it describes:
-            # by the mass left in the hopper, and by the mass flow [kg/s]
-            # for the number rate [#/um/s] of the outlet, from which the
-            # stream derives its mass flow.
+        # The population scales with the mass it describes: by the mass left
+        # in the hopper, and by the mass flow for the rates of the outlet.
+        population = {}  # of the hopper: [#/um] or [m**n]
+        outlet_settings = {'mass_flow': final_flow}  # [kg/s]
+        moment_rates = None  # [m**n/s]
+        if getattr(powder, 'distrib', None) is not None:
             per_mass = powder.distrib / powder.mass  # [#/um/kg]
-            powder.updatePhase(distrib=per_mass * final_mass,
-                               mass=final_mass)
-            size_distribution = {'distrib': per_mass * final_flow,
-                                 'x_distrib': powder.x_distrib,
-                                 'kv': powder.kv}
-            final_flow = 0.0  # [kg/s], derived from the number rate
-        else:
-            powder.updatePhase(mass=final_mass)
+            population = {'distrib': per_mass * final_mass}
+            outlet_settings = {
+                'mass_flow': 0.0,  # [kg/s], derived from the number rate
+                'distrib': per_mass * final_flow,  # [#/um/s]
+                'x_distrib': powder.x_distrib, 'kv': powder.kv}
+        elif getattr(powder, 'moments', None) is not None:
+            per_mass = powder.moments / powder.mass  # [m**n/kg]
+            population = {'moments': per_mass * final_mass}
+            outlet_settings['kv'] = powder.kv
+            moment_rates = per_mass * final_flow  # [m**n/s]
 
+        outlet = SolidStream(
+            powder.path_data, temp=powder.temp, pres=powder.pres,
+            mass_frac=powder.mass_frac.copy(), temp_ref=powder.temp_ref,
+            **outlet_settings)
+        if not hasattr(outlet, 'vol'):
+            # A stream built from its composition gains a volume flow with
+            # its mass flow, which the stream table reads.
+            outlet.updatePhase(mass_flow=final_flow, moments=moment_rates)
+        if moment_rates is not None:
+            # As in a SolidPhase built from moments. A unit that looks for a
+            # population by this attribute must find that there is one.
+            outlet.num_mom = moment_rates.size  # [-]
+            outlet.x_distrib = powder.x_distrib
+            outlet.distrib = None
+
+        refill_powder = self._refill_record(float(refilled_mass[-1]))
+
+        # Nothing is published until every object above has been built.
+        powder.updatePhase(mass=final_mass, **population)
+        self.result = DynamicResult(self.states_di, self.fstates_di,
+                                    **profiles)
+        self.outputs = profiles
+        self.Outlet = outlet
+        self._refill_powder = refill_powder
         self.integral_term = float(integral_term[-1])  # [rev/s]
         self.refilled_mass = float(refilled_mass[-1])  # [kg]
         self.elapsed_time = float(time[-1])  # [s]
 
-        self.Outlet = SolidStream(
-            powder.path_data, temp=powder.temp, pres=powder.pres,
-            mass_flow=final_flow, mass_frac=powder.mass_frac.copy(),
-            temp_ref=powder.temp_ref, **size_distribution)
-        if not hasattr(self.Outlet, 'vol'):
-            # A stream built from its composition gains a volume flow with
-            # its mass flow, which the stream table reads.
-            self.Outlet.updatePhase(mass_flow=final_flow)
+    def _refill_record(self, refilled_mass: float) -> Optional[SolidPhase]:
+        """Add the refills of a solve to the powder of the earlier ones.
 
-        if self.refilled_mass > 0:
-            refill = SolidPhase(
-                powder.path_data, temp=powder.temp, temp_ref=powder.temp_ref,
-                pres=powder.pres, mass=self.refilled_mass,
-                mass_frac=powder.mass_frac.copy())
-            # SimulationExec takes an inlet without an upstream unit as a
-            # raw material; SolidPhase does not define the attribute.
-            refill.y_upstream = None
-            self._refill_powder = refill
+        Parameters
+        ----------
+        refilled_mass : float
+            Mass that refills have added by the end of the solve [kg].
+
+        Returns
+        -------
+        SolidPhase or None
+            Powder of all refills [kg], or None if there were none. The mass
+            fractions [-], temperature [K] and pressure [Pa] are averages of
+            the earlier record and the present charge, weighted by the mass
+            each of them stands for.
+        """
+        earlier = self._refill_powder
+        if refilled_mass == self.refilled_mass:
+            return earlier
+
+        powder = self.Solid_1
+        # [-], share of the refilled mass that entered in this solve.
+        share = 1.0 - self.refilled_mass / refilled_mass
+
+        def averaged(name: str) -> Union[float, np.ndarray]:
+            """Return the mass average of an attribute, in its unit."""
+            if earlier is None:
+                return deepcopy(getattr(powder, name))
+            return ((1.0 - share) * getattr(earlier, name)
+                    + share * getattr(powder, name))
+
+        refill = SolidPhase(
+            powder.path_data, temp=averaged('temp'),
+            temp_ref=powder.temp_ref, pres=averaged('pres'),
+            mass=refilled_mass, mass_frac=averaged('mass_frac'))
+        # SimulationExec takes an inlet without an upstream unit as a raw
+        # material; SolidPhase does not define the attribute.
+        refill.y_upstream = None
+
+        return refill

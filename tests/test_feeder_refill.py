@@ -12,6 +12,8 @@ the start-up of the flow. The powder is the two-species charge of
 second per test.
 """
 
+import json
+
 import numpy as np
 import pytest
 from scipy.integrate import trapezoid
@@ -20,6 +22,7 @@ from scipy.optimize import brentq
 from PharmaPy.Errors import PharmaPyTypeError, PharmaPyValueError
 from PharmaPy.Feeders import FeedFactor, LossInWeightFeeder
 from PharmaPy.Phases import SolidPhase
+from PharmaPy.SimExec import SimulationExec
 
 pytestmark = pytest.mark.unit
 
@@ -542,18 +545,78 @@ def test_charge_below_the_start_mass_is_refilled_at_once(path):
 
 
 def test_hopper_recharged_above_the_stop_mass_ends_the_refill(path):
-    feeder = _constant_feeder(path, mass=0.06)
-    feeder.solve_unit(runtime=2.5)
+    """A recharge ends the refill and leaves the powder it added as it was.
+
+    The first refill adds 2.5 s of powder with 10 % of species A at 310 K.
+    The recharge has 90 % of A at 300 K, and so does the powder of the
+    refill that follows it.
+    """
+    sheet = SimulationExec(path, flowsheet={'F01': []})
+    sheet.F01 = feeder = _constant_feeder(path, mass=0.06)
+    feeder.Phases = SolidPhase(path, mass=0.06, mass_frac=CHARGE_FRACTIONS,
+                               temp=310.0)
+    sheet.SolveFlowsheet(kwargs_run={'F01': {'runtime': 2.5}}, verbose=False)
     refilled = feeder.refilled_mass  # [kg]
+    assert refilled == pytest.approx(2.5 * REFILL_FLOW, rel=SOLVER_RTOL)
     assert feeder.refilling is True
 
-    feeder.Phases = SolidPhase(path, mass=CHARGE_MASS,
-                               mass_frac=CHARGE_FRACTIONS)
+    feeder.Phases = SolidPhase(path, mass=CHARGE_MASS, temp=300.0,
+                               mass_frac=[0.9, 0.1, 0.0, 0.0, 0.0])
     feeder.solve_unit(runtime=10.0)
 
     assert feeder.refilling is False
     assert feeder.result.refilled_mass[-1] == refilled
     assert feeder.Solid_1.mass < CHARGE_MASS
+    raw = sheet.GetRawMaterials()
+    refill = raw.xs('Inlet_0', level=1).iloc[0]
+    assert refill['mass'] == refilled
+    assert refill['mass_A'] == pytest.approx(0.1 * refilled,
+                                             rel=ALGEBRAIC_RTOL)
+    assert refill['mass_B'] == pytest.approx(0.9 * refilled,
+                                             rel=ALGEBRAIC_RTOL)
+    assert feeder.Inlet.temp == 310.0
+    charge = raw.xs('Initial_holdup', level=1).iloc[0]
+    assert charge['mass_A'] == pytest.approx(0.9 * CHARGE_MASS,
+                                             rel=ALGEBRAIC_RTOL)
+
+    # The 0.3 kg fall to 0.1 kg in about 100 s, then the refill adds the
+    # powder of the recharge.
+    feeder.solve_unit(runtime=110.0)
+
+    added = feeder.refilled_mass - refilled  # [kg]
+    assert added > 0.1
+    refill = sheet.GetRawMaterials().xs('Inlet_0', level=1).iloc[0]
+    assert refill['mass'] == feeder.refilled_mass
+    assert refill['mass_A'] == pytest.approx(0.1 * refilled + 0.9 * added,
+                                             rel=ALGEBRAIC_RTOL)
+    assert refill['mass_B'] == pytest.approx(0.9 * refilled + 0.1 * added,
+                                             rel=ALGEBRAIC_RTOL)
+    assert feeder.Inlet.temp == pytest.approx(
+        (310.0 * refilled + 300.0 * added) / feeder.refilled_mass,
+        rel=ALGEBRAIC_RTOL)
+
+
+def test_recharge_with_other_species_is_refused_after_a_refill(path,
+                                                               tmp_path):
+    with open(path, encoding='utf-8') as database:
+        properties = json.load(database)
+    # The same species in another order, so only their names tell.
+    other = tmp_path / 'other_species.json'
+    other.write_text(json.dumps(dict(reversed(properties.items()))),
+                     encoding='utf-8')
+    recharge = SolidPhase(str(other), mass=CHARGE_MASS,
+                          mass_frac=CHARGE_FRACTIONS)
+    feeder = _constant_feeder(path, mass=0.06)
+    feeder.solve_unit(runtime=2.5)
+    charged, snapshot = feeder.Solid_1, feeder.__original_phase__
+
+    with pytest.raises(PharmaPyValueError,
+                       match='species of the hopper charge.* differ from'):
+        feeder.Phases = recharge
+
+    assert feeder.Phases == [charged]
+    assert feeder.Solid_1 is charged
+    assert feeder.__original_phase__ is snapshot
 
 
 def test_refill_slower_than_the_screw_lets_the_hopper_empty(path):
@@ -712,6 +775,56 @@ def test_held_speed_outlasts_a_split_solve_and_a_setpoint_change(path):
                                rtol=SOLVER_RTOL)
     assert feeder.held_screw_speed == pytest.approx(held_speed,
                                                     rel=SOLVER_RTOL)
+
+
+@pytest.mark.parametrize('new_setpoint', [0.0, 0.1 * SETPOINT])
+def test_screw_stops_instead_of_turning_backwards(path, new_setpoint):
+    """A setpoint cut after a held refill stops the screw.
+
+    The refill holds the screw at rest while the setpoint rises, so control
+    resumes with the integral term near ``-Kp * F_set``. When the setpoint
+    is cut 0.5 s later, the control law asks for a negative screw speed.
+    """
+    feeder = _constant_feeder(path, mass=0.06, hold=True)
+    feeder.mass_flow_setpoint = 0.0
+    feeder.solve_unit(runtime=1.0)
+    feeder.mass_flow_setpoint = SETPOINT
+    feeder.solve_unit(runtime=9.0)
+    assert feeder.refilling is False
+    # The case needs a negative command: Kp * F_set + I < 0.
+    assert PROPORTIONAL_GAIN * new_setpoint + feeder.integral_term < 0
+    mass = feeder.Solid_1.mass  # [kg]
+
+    feeder.mass_flow_setpoint = new_setpoint
+    feeder.solve_unit(time_grid=[10.0, 12.0, 15.0])
+
+    # From rest, F = F_set * (1 - exp(-t / tau)) without a delay.
+    loop = 1.0 + PROPORTIONAL_GAIN * CONSTANT_FEED_FACTOR  # [-]
+    time_constant = loop / (INTEGRAL_GAIN * CONSTANT_FEED_FACTOR)  # [s]
+    elapsed = np.array([0.0, 2.0, 5.0])  # [s]
+    decay = np.exp(-elapsed / time_constant)  # [-]
+    mass_flow = new_setpoint * (1 - decay)  # [kg/s]
+    delivered = new_setpoint * (elapsed
+                                - time_constant * (1 - decay))  # [kg]
+    result = feeder.result
+    # The absolute tolerance covers round-off at zero speed, 1e-12 of the
+    # setpoint of the module.
+    np.testing.assert_allclose(result.mass_flow, mass_flow, rtol=SOLVER_RTOL,
+                               atol=ALGEBRAIC_RTOL * SETPOINT)
+    assert np.all(result.screw_speed >= 0)
+    np.testing.assert_allclose(result.mass, mass - delivered,
+                               rtol=SOLVER_RTOL)
+    assert result.refilled_mass[-1] == result.refilled_mass[0]
+    assert feeder.Outlet.mass_flow == result.mass_flow[-1]
+    if new_setpoint == 0:
+        assert feeder.Outlet.mass_flow == 0
+        assert feeder.Solid_1.mass == mass
+
+        # A later setpoint starts the feeder as from new.
+        feeder.mass_flow_setpoint = SETPOINT
+        feeder.solve_unit(runtime=5.0)
+        assert feeder.Outlet.mass_flow == pytest.approx(_delivered(5.0)[0],
+                                                        rel=SOLVER_RTOL)
 
 
 def test_recharged_hopper_releases_the_held_screw(path):
