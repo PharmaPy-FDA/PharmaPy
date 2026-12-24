@@ -10,10 +10,10 @@ et al. (2019) and Wang et al. (2017).
 .. important::
 
    The parameter values on this page are those of Shahab et al. (2026), Table
-   A.5, with the two densities in the order of the authors' implementation.
-   They are **not fitted** to a particular powder or feeder: fit the feed
-   factor and the controller gains to calibration runs of your own feeder
-   before you rely on the numbers.
+   A.5, with the two densities in the order of the authors' implementation
+   (see `Source of the parameter values`_). They are **not fitted** to a
+   particular powder or feeder: fit the feed factor and the controller gains to
+   calibration runs of your own feeder before you rely on the numbers.
 
 Model
 -----
@@ -42,6 +42,11 @@ refill flow :math:`F_r` [kg/s]:
 :math:`I` [rev/s] is the integral term. The flow approaches the setpoint with
 the time constant :math:`(1 + K_p f\!f) / (K_i f\!f)`, and the screw speed then
 follows :math:`F_{set} / f\!f(W)`: it rises as the hopper empties.
+
+The screw only turns forward. After a setpoint cut between two solves the
+control law can ask for a negative speed; the screw then stands still, and
+:math:`I` restarts from :math:`-K_p F_{set}`, the value for zero speed, so that
+the flow rises from zero without a delay when the setpoint asks for powder.
 
 Feed factor
 -----------
@@ -95,22 +100,26 @@ Discharge
 
 Charge the hopper through ``Phases`` with one ``SolidPhase``. Two species of
 the test database stand in for an API and an excipient. The gains are those of
-the implementation behind Shahab et al. (2026), converted to SI. ``solve_unit``
-takes a ``runtime`` or a ``time_grid`` [s], and a second call continues from
-the end of the first.
+the implementation behind Shahab et al. (2026): 3.0 rpm per kg/h and 5.0 rpm per
+kg/h and second. ``solve_unit`` takes a ``runtime`` or a ``time_grid`` [s], and
+a second call continues from the end of the first.
 
 .. testcode::
 
    SETPOINT = 9.0 / SECONDS_PER_HOUR  # [kg/s], 9 kg/h
    CHARGE = 5.0  # [kg]
    POWDER = [0.1, 0.9, 0.0, 0.0, 0.0]  # [-], mass fractions of A, B, C, D, solvent
+   # 1 rpm/(kg/h) = (1/60 rev/s) / (1/3600 kg/s) = 60 rev/kg
+   GAIN_TO_SI = SECONDS_PER_HOUR / SECONDS_PER_MINUTE  # [(rev/kg)/(rpm/(kg/h))]
+   PROPORTIONAL_GAIN = 3.0 * GAIN_TO_SI  # [rev/kg], 180
+   INTEGRAL_GAIN = 5.0 * GAIN_TO_SI  # [rev/(kg s)], 300
 
 
    def feeder(**settings):
        """Build a charged feeder; ``settings`` are refill settings."""
        unit = LossInWeightFeeder(feed_factor, SETPOINT,
-                                 proportional_gain=180.0,  # [rev/kg]
-                                 integral_gain=300.0,  # [rev/(kg s)]
+                                 proportional_gain=PROPORTIONAL_GAIN,
+                                 integral_gain=INTEGRAL_GAIN,
                                  **settings)
        unit.Phases = SolidPhase(path_data, mass=CHARGE, mass_frac=POWDER)
        return unit
@@ -132,6 +141,9 @@ the end of the first.
 [rev/s] and ``mass_flow`` [kg/s]. ``Outlet`` is a ``SolidStream`` with the final
 mass flow and the composition of the charge. A solve in which the hopper would
 run empty raises an error and leaves the feeder unchanged.
+
+A size distribution or moments of the charge follow the powder to the outlet.
+They must describe the mass of the charge, otherwise ``Phases`` refuses it.
 
 Refill
 ------
@@ -181,7 +193,9 @@ In a flowsheet
 
 The feeder runs in ``SimulationExec`` as a source unit. The raw material table
 reports the charge as the initial holdup and the powder added by refills as an
-inlet.
+inlet. A new charge between two solves replaces the content of the hopper: the
+table then reports the new charge instead of the first one, and the powder that
+earlier refills added keeps its composition.
 
 .. testcode::
 
@@ -198,6 +212,53 @@ inlet.
    Inlet_0: 2.03 kg
    Initial_holdup: 5.00 kg
 
+Source of the parameter values
+------------------------------
+
+Shahab et al. (2026) print neither the controller gains nor the order of the two
+densities that gives their Fig. 4. Both come from ``Feeder_model.py``, the
+authors' unpublished script. It has no revision number; the copy used here was
+received on 10 December 2026 and has the SHA-256 checksum
+``07e786cb8debeba48546f524da00e068bf57f9572da9a06ed04c2b21d407f004``.
+
+.. list-table::
+   :header-rows: 1
+
+   * - Value in ``Feeder_model.py``
+     - Where
+     - Value on this page
+   * - ``rho_ini = 0.33``, ``rho_sat = 0.4`` g/cm\ :sup:`3`
+     - ``ff_decay``
+     - 330 and 400 kg/m\ :sup:`3`; Table A.5 prints them the other way round
+   * - ``Kp = 3.0`` rpm/(kg/h)
+     - ``PID(3.0, 5.0, 0.1, ...)`` in ``solve_UO_EXCP``
+     - 3.0 x 3600 / 60 = 180 rev/kg
+   * - ``Ki = 5.0`` rpm/(kg/h)/s
+     - same call
+     - 5.0 x 3600 / 60 = 300 rev/(kg s)
+   * - ``Kd = 0.1`` rpm s/(kg/h), ``offset = 1`` rpm
+     - same call and ``PID``
+     - not used: the controller here has no derivative term and no bias
+
+The excipient feeder of Fig. 4 delivers 9 kg/h from a 5 kg charge. The script
+gives screw speeds of 251.4 rpm at 100 s and 257.3 rpm at 1000 s, and refills at
+1005 s. The discharge above gives:
+
+.. testcode::
+
+   profile = discharge.result
+   for time in (100.0, 1000.0):  # [s]
+       speed = np.interp(time, profile.time, profile.screw_speed)  # [rev/s]
+       print(f"{time:.0f} s: {SECONDS_PER_MINUTE * speed:.1f} rpm")
+
+.. testoutput::
+
+   100 s: 251.5 rpm
+   1000 s: 257.7 rpm
+
+With the densities in the printed order the screw would run at about 301 rpm and
+slow down as the hopper empties, unlike in Fig. 4.
+
 Limits of the model
 -------------------
 
@@ -210,7 +271,8 @@ Limits of the model
   implementation behind Shahab et al. (2026) evaluates it at a fixed time, where
   it changes the effective density by less than 0.2 %.
 - The refill powder is the powder of the charge. After a held refill, control
-  resumes from the held speed without a step, which is an assumption.
+  resumes from the held speed without a step, which is an assumption. So is the
+  restart from rest after a setpoint cut.
 - The feeder does not yet publish the outlet profiles that a downstream unit
   reads, so it cannot feed another unit of a flowsheet.
 
