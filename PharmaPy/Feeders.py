@@ -145,6 +145,95 @@ def _check_population(powder: SolidPhase) -> None:
             'that the population sets it, or from bin weights and the mass.')
 
 
+def _resolve_solve_times(elapsed_time: float, runtime: Optional[float],
+                         time_grid: Optional[Sequence[float]], unit: str
+                         ) -> Tuple[Optional[np.ndarray], float]:
+    """Resolve the reporting times and the end time of a solve.
+
+    Parameters
+    ----------
+    elapsed_time : float
+        Time the unit has already been solved for [s].
+    runtime : float or None
+        Duration from the elapsed time [s], zero or positive.
+    time_grid : sequence of float or None
+        Reporting times on the unit's time axis [s], shape (num_times,).
+    unit : str
+        Name of the unit used in the error message, such as ``'feeder'``.
+
+    Returns
+    -------
+    report_times : numpy.ndarray or None
+        ``time_grid`` as a float array [s], or None with ``runtime``.
+    final_time : float
+        End of the solve on the unit's time axis [s].
+
+    Raises
+    ------
+    PharmaPyValueError
+        If both or neither of the two are given, ``runtime`` is not finite
+        or is negative, or ``time_grid`` is not a one-dimensional finite,
+        strictly increasing sequence that starts at or after the elapsed
+        time.
+    """
+    if (runtime is None) == (time_grid is None):
+        raise PharmaPyValueError(
+            "Give exactly one of 'runtime' and 'time_grid'.")
+
+    if runtime is not None:
+        duration = _require_finite('runtime', runtime, strict=False)  # [s]
+        return None, elapsed_time + duration
+
+    try:
+        grid = np.asarray(time_grid, dtype=float)  # [s]
+    except (TypeError, ValueError):
+        grid = np.array(np.nan)
+
+    valid = (grid.ndim == 1 and grid.size > 0
+             and bool(np.all(np.isfinite(grid)))
+             and bool(np.all(np.diff(grid) > 0))
+             and grid[0] >= elapsed_time)
+    if not valid:
+        raise PharmaPyValueError(
+            "'time_grid' must be a one-dimensional sequence of finite, "
+            'strictly increasing times [s] that starts at or after the '
+            f'elapsed time of the {unit} ({elapsed_time:g} s).')
+
+    return grid, float(grid[-1])
+
+
+def _attach_outlet_profile(stream: SolidStream, time: np.ndarray,
+                           mass_flow: np.ndarray, mass_frac: np.ndarray
+                           ) -> None:
+    """Attach the profiles of a solve to the outlet stream of a unit.
+
+    Parameters
+    ----------
+    stream : SolidStream
+        Outlet stream, which holds the final mass flow and composition.
+    time : numpy.ndarray
+        Reported times [s], shape (num_times,).
+    mass_flow : numpy.ndarray
+        Mass flow at those times [kg/s], shape (num_times,).
+    mass_frac : numpy.ndarray
+        Mass fractions at those times [-], shape (num_times, num_species).
+
+    Notes
+    -----
+    The stream gains ``time_upstream`` [s] and, as both ``y_upstream`` and
+    ``y_inlet``, a mapping of ``'mass_flow'`` [kg/s] and ``'mass_frac'``
+    [-] to copies of the profiles. These are the attributes that a
+    flowsheet connection sets on the stream it transfers, so a unit that
+    is given the stream directly finds the profiles where a connected
+    unit does.
+    """
+    profiles = {'mass_flow': np.array(mass_flow, dtype=float),
+                'mass_frac': np.array(mass_frac, dtype=float)}
+    stream.time_upstream = np.array(time, dtype=float)  # [s]
+    stream.y_upstream = profiles  # [kg/s], [-]
+    stream.y_inlet = profiles  # [kg/s], [-]
+
+
 class FeedFactor:
     """Powder mass per screw revolution as a function of hopper mass.
 
@@ -835,35 +924,10 @@ class LossInWeightFeeder:
         Raises
         ------
         PharmaPyValueError
-            If both or neither of the two are given, ``runtime`` is not
-            finite or is negative, or ``time_grid`` is not a one-dimensional
-            finite, strictly increasing sequence that starts at or after the
-            elapsed time.
+            See ``_resolve_solve_times``.
         """
-        if (runtime is None) == (time_grid is None):
-            raise PharmaPyValueError(
-                "Give exactly one of 'runtime' and 'time_grid'.")
-
-        if runtime is not None:
-            duration = _require_finite('runtime', runtime, strict=False)  # [s]
-            return None, self.elapsed_time + duration
-
-        try:
-            grid = np.asarray(time_grid, dtype=float)  # [s]
-        except (TypeError, ValueError):
-            grid = np.array(np.nan)
-
-        valid = (grid.ndim == 1 and grid.size > 0
-                 and bool(np.all(np.isfinite(grid)))
-                 and bool(np.all(np.diff(grid) > 0))
-                 and grid[0] >= self.elapsed_time)
-        if not valid:
-            raise PharmaPyValueError(
-                "'time_grid' must be a one-dimensional sequence of finite, "
-                'strictly increasing times [s] that starts at or after the '
-                f'elapsed time of the feeder ({self.elapsed_time:g} s).')
-
-        return grid, float(grid[-1])
+        return _resolve_solve_times(self.elapsed_time, runtime, time_grid,
+                                    'feeder')
 
     def solve_unit(self, runtime: Optional[float] = None,
                    time_grid: Optional[Sequence[float]] = None,
@@ -1033,8 +1097,9 @@ class LossInWeightFeeder:
         hopper and carried to the outlet as a number rate [#/um/s] with the
         same shape. The moments [m**n] of a charge without a distribution
         are scaled in the same way, and the outlet carries them as moment
-        rates [m**n/s]. ``Inlet`` becomes the powder that refills have
-        added.
+        rates [m**n/s]. ``Outlet`` also carries the mass-flow and
+        composition profiles of this solve, see ``_attach_outlet_profile``.
+        ``Inlet`` becomes the powder that refills have added.
         """
         mass = states[:, 0]  # [kg]
         integral_term = states[:, 1]  # [rev/s]
@@ -1083,6 +1148,10 @@ class LossInWeightFeeder:
             outlet.num_mom = moment_rates.size  # [-]
             outlet.x_distrib = powder.x_distrib
             outlet.distrib = None
+
+        _attach_outlet_profile(
+            outlet, time, mass_flow,
+            np.tile(outlet.mass_frac, (time.size, 1)))
 
         refill_powder = self._refill_record(float(refilled_mass[-1]))
 

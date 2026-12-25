@@ -36,3 +36,11 @@ Feeders
    :members:
    :undoc-members:
    :show-inheritance:
+
+Blenders
+==============
+
+.. automodule:: PharmaPy.Blenders
+   :members:
+   :undoc-members:
+   :show-inheritance:

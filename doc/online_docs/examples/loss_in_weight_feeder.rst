@@ -273,8 +273,10 @@ Limits of the model
 - The refill powder is the powder of the charge. After a held refill, control
   resumes from the held speed without a step, which is an assumption. So is the
   restart from rest after a setpoint cut.
-- The feeder does not yet publish the outlet profiles that a downstream unit
-  reads, so it cannot feed another unit of a flowsheet.
+- ``Outlet`` carries the mass-flow and composition profiles of the last solve,
+  which a :doc:`continuous_blender` reads when it is given that outlet. The
+  feeder cannot yet feed another unit through the connections of a
+  ``SimulationExec`` flowsheet.
 
 References
 ----------
