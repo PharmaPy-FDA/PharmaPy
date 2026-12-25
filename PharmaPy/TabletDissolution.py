@@ -5,11 +5,13 @@ dissolution of the crystals under sink conditions.
 """
 
 import math
+import sys
 from typing import Sequence, Tuple, Union
 
 import numpy as np
+from scipy.optimize import brentq
 
-from PharmaPy.Errors import PharmaPyValueError
+from PharmaPy.Errors import PharmaPyTypeError, PharmaPyValueError
 from PharmaPy.Feeders import _require_finite
 from PharmaPy.RollerCompactors import _require_values
 from PharmaPy.TabletQuality import _volume_distribution
@@ -19,6 +21,17 @@ from PharmaPy.TabletQuality import _volume_distribution
 # the size in micrometres in their Eq. 6, so a rate coefficient of their
 # Table 8 is the rate of a crystal of one micrometre.
 REFERENCE_SIZE = 1.0e-6
+# [-], nodes of the Gauss-Legendre rule over the release of a tablet.
+# Design choice from a measurement. The rule is least accurate when
+# crystals vanish while the tablet still releases others, which puts kinks
+# in the integrand: for crystals of one and of two sizes in that case, 64
+# nodes gave the dissolved fraction within 2e-8 of an adaptive quadrature
+# that breaks at the kinks, 32 nodes within 4e-7 and 16 nodes within 4e-6.
+QUADRATURE_NODES = 64
+# [-], relative tolerance of the time at which a fraction has dissolved.
+# Design choice: it is below the accuracy of the dissolved fraction with
+# ``QUADRATURE_NODES``, so that the root finding adds no error of its own.
+TIME_RTOL = 1.0e-9
 
 
 def exponential_capillary_radius(porosity: Union[float, np.ndarray],
@@ -225,6 +238,11 @@ class _PenetrationRelease:
     def wetting_time(self) -> float:
         """Time at which the liquid reaches ``wetting_depth`` [s]."""
         return self.wetting_depth ** 2 / self.penetration_coefficient
+
+    @property
+    def release_depth(self) -> float:
+        """Depth beyond which the tablet releases nothing more [m]."""
+        return self.wetting_depth
 
     def depth(self, time: Union[float, np.ndarray]
               ) -> Union[float, np.ndarray]:
@@ -434,6 +452,15 @@ class FirstOrderRelease(_PenetrationRelease):
         """Cube root of the volume of the pores of the tablet [m]."""
         return self.pore_volume ** (1 / 3)
 
+    @property
+    def release_depth(self) -> float:
+        """Depth beyond which the release is lost in round-off [m].
+
+        The bound fraction ``exp(-depth / pore_length)`` is there below
+        the spacing of floating-point numbers at one.
+        """
+        return -math.log(sys.float_info.epsilon) * self.pore_length
+
     def released_at_depth(self, depth: Union[float, np.ndarray]
                           ) -> Union[float, np.ndarray]:
         """Evaluate the released fraction at a depth of the front.
@@ -637,3 +664,164 @@ class CrystalDissolution:
         volume_left = (left / start) ** (3 / (1 - self.exponent))  # [-]
 
         return (1 - volume_left) @ self.volume_fractions
+
+
+class DissolvingTablet:
+    """Dissolution of the drug of a tablet under sink conditions.
+
+    The crystals of a tablet start to dissolve when the tablet releases
+    them, so the dissolved fraction of the drug is the convolution in time
+    of the release with the dissolution of loose crystals::
+
+        dissolved(time) = integral over the release up to time of
+            crystals.dissolved_fraction(time - release_time)
+
+    which is Eq. 23 of Ferdoush and Gonzalez (2024, Int. J. Pharm.
+    664:124635). With a ``FirstOrderRelease`` it is the solution of the
+    two population balances of Yang et al. (2026, Int. J. Pharm.
+    701:127084, Eqs. 16 to 18) far from saturation.
+
+    Parameters
+    ----------
+    crystals : CrystalDissolution
+        Crystals of the drug and their dissolution as loose crystals.
+    release : WettingFront or FirstOrderRelease
+        Release of the crystals from the tablet.
+    quadrature_nodes : int, optional
+        Nodes of the Gauss-Legendre rule that evaluates the integral [-],
+        at least two. Default ``QUADRATURE_NODES``.
+
+    Raises
+    ------
+    PharmaPyTypeError
+        If ``crystals`` is not a ``CrystalDissolution`` or ``release`` is
+        not one of the release laws of this module.
+    PharmaPyValueError
+        If ``quadrature_nodes`` is not an integer of at least two.
+
+    Notes
+    -----
+    The integral runs over the depth of the liquid front, in which the
+    release has no singularity at time zero. The weights of the rule add
+    up to the released fraction, so the dissolved fraction never exceeds
+    it.
+
+    Every crystal is taken to dissolve as a loose one from its release
+    on, in a liquid that stays far from saturation.
+    """
+
+    def __init__(self, crystals: CrystalDissolution,
+                 release: _PenetrationRelease,
+                 quadrature_nodes: int = QUADRATURE_NODES) -> None:
+        """Store the crystals and the release; see the class docstring."""
+        if not isinstance(crystals, CrystalDissolution):
+            raise PharmaPyTypeError(
+                "'crystals' must be a CrystalDissolution; got "
+                f'{type(crystals).__name__}.')
+        if not isinstance(release, _PenetrationRelease):
+            raise PharmaPyTypeError(
+                "'release' must be a WettingFront or a FirstOrderRelease; "
+                f'got {type(release).__name__}.')
+        if (not isinstance(quadrature_nodes, (int, np.integer))
+                or quadrature_nodes < 2):
+            raise PharmaPyValueError(
+                "'quadrature_nodes' must be an integer of at least 2; got "
+                f'{quadrature_nodes!r}.')
+
+        self.crystals = crystals
+        self.release = release
+        self.quadrature_nodes = int(quadrature_nodes)  # [-]
+
+    def dissolved_fraction(self, time: Union[float, np.ndarray]
+                           ) -> Union[float, np.ndarray]:
+        """Evaluate the dissolved fraction of the drug of the tablet.
+
+        Parameters
+        ----------
+        time : float or numpy.ndarray
+            Time since the tablet met the liquid [s], not negative, any
+            shape.
+
+        Returns
+        -------
+        float or numpy.ndarray
+            Fraction of the drug of the tablet that has dissolved [-],
+            from zero to one, with the shape of ``time``.
+
+        Raises
+        ------
+        PharmaPyValueError
+            If a time is not finite or is negative.
+        """
+        elapsed = _require_values('time', time)  # [s]
+        nodes, weights = np.polynomial.legendre.leggauss(
+            self.quadrature_nodes)  # [-], on -1 to 1
+        coefficient = self.release.penetration_coefficient  # [m**2/s]
+        limit = self.release.release_depth  # [m]
+
+        dissolved = np.empty(elapsed.shape)  # [-]
+        for index, instant in np.ndenumerate(elapsed):
+            reach = min(math.sqrt(coefficient * instant), limit)  # [m]
+            depth = reach / 2 * (nodes + 1)  # [m]
+            # Time in the liquid of the crystals released at each depth.
+            # The nodes lie inside the range, so it is positive.
+            age = instant - depth ** 2 / coefficient  # [s]
+            dissolved[index] = reach / 2 * np.sum(
+                weights * self.release.release_per_depth(depth)
+                * self.crystals.dissolved_fraction(age))
+
+        return dissolved[()]
+
+    def time_to_dissolve(self, fraction: Union[float, np.ndarray]
+                         ) -> Union[float, np.ndarray]:
+        """Evaluate the time at which a fraction of the drug has dissolved.
+
+        Parameters
+        ----------
+        fraction : float or numpy.ndarray
+            Dissolved fraction of the drug of the tablet [-], above zero
+            and below one, any shape; 0.5 gives the time of half
+            dissolution.
+
+        Returns
+        -------
+        float or numpy.ndarray
+            Time since the tablet met the liquid [s], with the shape of
+            ``fraction``, to a relative tolerance of ``TIME_RTOL``.
+
+        Raises
+        ------
+        PharmaPyValueError
+            If a fraction is not finite or is outside zero to one, or if
+            it is within round-off of one, which the dissolved fraction
+            does not resolve.
+        """
+        target = _require_values('fraction', fraction, positive=True)  # [-]
+        if np.any(target >= 1):
+            raise PharmaPyValueError(
+                "'fraction' must be below 1; got "
+                f'{fraction!r}. A tablet with a WettingFront is dissolved '
+                "at its 'wetting_time' plus the 'dissolution_time' of its "
+                'crystals.')
+
+        # Time at which the release is over, to round-off for a
+        # FirstOrderRelease, and the crystals released last have vanished.
+        end = (self.release.release_depth ** 2
+               / self.release.penetration_coefficient
+               + self.crystals.dissolution_time)  # [s]
+        if np.any(target > self.dissolved_fraction(end)):
+            raise PharmaPyValueError(
+                f"'fraction' is within round-off of 1 in {fraction!r}, "
+                'which the dissolved fraction of the tablet does not '
+                'resolve; ask for a smaller fraction.')
+
+        times = np.empty(target.shape)  # [s]
+        for index, level in np.ndenumerate(target):
+            # The absolute tolerance is the smallest positive number, so
+            # that the relative one decides.
+            times[index] = brentq(
+                lambda instant, level=level:
+                self.dissolved_fraction(instant) - level,
+                0.0, end, xtol=sys.float_info.min, rtol=TIME_RTOL)
+
+        return times[()]
