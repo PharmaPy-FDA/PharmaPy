@@ -193,6 +193,33 @@ This file gathers literature cited by PharmaPy source, tests, and documentation.
   `ContentUniformity`; Table 1, densities of the `ContentUniformity` examples
   and tests; Table 2, limit of the content uniformity.
 
+## Tablet Dissolution
+
+- Ferdoush, S.; Gonzalez, M. (2024). A two-stage mechanistic reduced-order
+  model of pharmaceutical tablet dissolution: Population balance modeling and
+  tablet wetting functions. International Journal of Pharmaceutics, 664,
+  124635. DOI: https://doi.org/10.1016/j.ijpharm.2024.124635. Eqs. 5, 6 and
+  9, `CrystalDissolution` at a constant rate; Eqs. 19 to 22, `WettingFront`;
+  Eq. 23, `DissolvingTablet`; Eq. 29, `exponential_capillary_radius`; Tables
+  1 to 3 and 7 and Section 5.2, parameters and tablets of the examples and
+  tests.
+- Shahab, M.; Matsunami, K.; Nagy, Z. K.; Reklaitis, G. V. (2026). PharmaPy 2.0:
+  Dynamic process modeling and analysis of end-to-end continuous pharmaceutical
+  manufacturing. Computers and Chemical Engineering, 209, 109593.
+  DOI: https://doi.org/10.1016/j.compchemeng.2026.109593. Eqs. 6 to 8,
+  dissolution of directly compressed tablets; Table 2, limit of the
+  dissolution time; Tables 1 and E.8, press and densities of the
+  `SinkDissolution` example.
+- Yang, M.-H.; Rossi, F.; Zhang, X.; Reklaitis, G. V.; Nagy, Z. K. (2026).
+  Predictive population balance modeling of pharmaceutical tablet
+  disintegration and dissolution behavior. International Journal of
+  Pharmaceutics, 701, 127084.
+  DOI: https://doi.org/10.1016/j.ijpharm.2026.127084. Eq. 6, size-dependent
+  rate of `CrystalDissolution`; Eqs. 13 and 16, `FirstOrderRelease`; Eqs.
+  16 to 18, `DissolvingTablet`; Eq. 14, `kozeny_carman_capillary_radius`;
+  Tables 3, 4 and 8 and Sections 3.3, 4.1 and 4.6, parameters of the
+  examples and tests.
+
 ## Numerical Linear Algebra
 
 - Golub, G. H.; Van Loan, C. F. (2013). Matrix Computations, 4th ed. Johns

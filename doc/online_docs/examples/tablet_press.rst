@@ -502,7 +502,8 @@ Limits of the model
 - The hopper is well mixed and the feed frame holds no powder, so a tablet has
   the composition of the hopper at that time. How much the dose varies among
   such tablets, because each holds a finite number of API particles, is on the
-  :doc:`content_uniformity` page.
+  :doc:`content_uniformity` page, and how fast their drug dissolves is on the
+  :doc:`tablet_dissolution` page.
 - The true density is that of the species in the property database, with
   additive volumes. Shahab et al. (2026) take the mass-weighted mean of the
   true densities, which is 1298 kg/m\ :sup:`3` for this blend.

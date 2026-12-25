@@ -17,5 +17,6 @@ Examples
    ribbon_mill
    tablet_press
    content_uniformity
+   tablet_dissolution
    PFR_Batch_solved
    PharmaPy_guide
