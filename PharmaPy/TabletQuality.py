@@ -33,6 +33,58 @@ SPHERE_SHAPE_FACTOR = math.pi / 6
 FRACTION_SUM_ATOL = 1e-6
 
 
+def _volume_distribution(sizes: Sequence[float],
+                         volume_fractions: Sequence[float]
+                         ) -> Tuple[np.ndarray, np.ndarray]:
+    """Return a size distribution by volume as arrays after checks.
+
+    Parameters
+    ----------
+    sizes : sequence of float
+        Particle sizes in one unit of length, shape (num_sizes,), in any
+        order.
+    volume_fractions : sequence of float
+        Fraction of the volume of the particles at each size [-], shape
+        (num_sizes,), which sum to one.
+
+    Returns
+    -------
+    lengths : numpy.ndarray
+        ``sizes`` as a float array in their unit, shape (num_sizes,).
+    fractions : numpy.ndarray
+        ``volume_fractions`` as a float array [-], shape (num_sizes,).
+
+    Raises
+    ------
+    PharmaPyValueError
+        If a size or a fraction is not finite or is negative, if the two
+        are not one-dimensional with one fraction per size, or if the
+        fractions do not sum to one within ``FRACTION_SUM_ATOL``.
+    """
+    lengths = _require_values('sizes', sizes)  # unit of ``sizes``
+    fractions = _require_values('volume_fractions',
+                                volume_fractions)  # [-]
+
+    if lengths.ndim != 1 or lengths.size == 0:
+        raise PharmaPyValueError(
+            "'sizes' must be a one-dimensional sequence with at least one "
+            f'size; got shape {lengths.shape}.')
+    if fractions.shape != lengths.shape:
+        raise PharmaPyValueError(
+            "'volume_fractions' must have one fraction per size, shape "
+            f'{lengths.shape}; got shape {fractions.shape}.')
+
+    total = float(fractions.sum())  # [-]
+    if abs(total - 1.0) > FRACTION_SUM_ATOL:
+        raise PharmaPyValueError(
+            f"'volume_fractions' must sum to one; they sum to {total:g}. "
+            'Divide them by their sum if they are in percent or are '
+            'densities, after checking that no part of the distribution '
+            'is missing.')
+
+    return lengths, fractions
+
+
 def weighted_mean_size(sizes: Sequence[float],
                        volume_fractions: Sequence[float]) -> float:
     """Evaluate the D[6,3] mean size of a size distribution by volume.
@@ -74,28 +126,117 @@ def weighted_mean_size(sizes: Sequence[float],
     at 100 um over fines gives a D[6,3] of 36.8 um (Hilden et al., 2012,
     "Method Validation Considerations").
     """
-    lengths = _require_values('sizes', sizes)  # unit of ``sizes``
-    fractions = _require_values('volume_fractions',
-                                volume_fractions)  # [-]
-
-    if lengths.ndim != 1 or lengths.size == 0:
-        raise PharmaPyValueError(
-            "'sizes' must be a one-dimensional sequence with at least one "
-            f'size; got shape {lengths.shape}.')
-    if fractions.shape != lengths.shape:
-        raise PharmaPyValueError(
-            "'volume_fractions' must have one fraction per size, shape "
-            f'{lengths.shape}; got shape {fractions.shape}.')
-
-    total = float(fractions.sum())  # [-]
-    if abs(total - 1.0) > FRACTION_SUM_ATOL:
-        raise PharmaPyValueError(
-            f"'volume_fractions' must sum to one; they sum to {total:g}. "
-            'Divide them by their sum if they are in percent or are '
-            'densities, after checking that no part of the distribution '
-            'is missing.')
+    lengths, fractions = _volume_distribution(sizes, volume_fractions)
 
     return float(np.sum(fractions * lengths ** 3) ** (1 / 3))
+
+
+def _phase_distribution(solid: SolidPhase, otherwise: str, corrected: str
+                        ) -> Tuple[np.ndarray, np.ndarray]:
+    """Read the sizes and volume fractions of the particles of a phase.
+
+    Parameters
+    ----------
+    solid : PharmaPy.Phases.SolidPhase
+        Solid phase with a size grid ``x_distrib`` [um] and a number
+        distribution ``distrib`` [#/um] on it.
+    otherwise : str
+        What to do with a phase that is described otherwise, for the
+        error message.
+    corrected : str
+        What takes the sizes and volume fractions of a corrected
+        distribution, for the error message.
+
+    Returns
+    -------
+    sizes : numpy.ndarray
+        Sizes of the grid of the phase [m], shape (num_sizes,).
+    volume_fractions : numpy.ndarray
+        Fraction of the volume of the particles at each size [-], shape
+        (num_sizes,), from ``SolidPhase.convert_distribution``.
+
+    Raises
+    ------
+    PharmaPyTypeError
+        If ``solid`` is not a ``SolidPhase``.
+    PharmaPySpecificationError
+        If the phase has no size distribution, as a phase that is
+        described by its moments or by its mass alone.
+    PharmaPyValueError
+        If the number distribution has a negative value or is zero at
+        every size.
+    """
+    if not isinstance(solid, SolidPhase):
+        raise PharmaPyTypeError(
+            "'solid' must be a PharmaPy SolidPhase; got "
+            f'{type(solid).__name__}.')
+
+    grid = getattr(solid, 'x_distrib', None)
+    numbers = getattr(solid, 'distrib', None)
+    if grid is None or numbers is None:
+        raise PharmaPySpecificationError(
+            'The solid phase has no size distribution: it needs both '
+            f"'x_distrib' and 'distrib'. {otherwise}")
+
+    numbers = np.asarray(numbers, dtype=float)  # [#/um]
+    if np.any(numbers < 0):
+        raise PharmaPyValueError(
+            'The number distribution of the solid phase has negative '
+            f'values, down to {numbers.min():g} against a largest '
+            f'value of {numbers.max():g} #/um. Correct the '
+            'distribution and give its sizes and volume fractions to '
+            f'{corrected}.')
+    if not np.any(numbers > 0):
+        raise PharmaPyValueError(
+            'The solid phase holds no particles: its number '
+            'distribution is zero at every size.')
+
+    sizes = np.asarray(grid, dtype=float) * METRE_PER_MICROMETRE  # [m]
+
+    return sizes, solid.convert_distribution(num_distr=numbers)
+
+
+def _api_column(press: TabletPress, api: str, quantity: str) -> int:
+    """Return the column of the API in the tablets of a solved press.
+
+    Parameters
+    ----------
+    press : PharmaPy.TabletPresses.TabletPress
+        Solved press, whose ``result`` holds its tablets.
+    api : str
+        Name of the species of the press that is the API.
+    quantity : str
+        What is asked of the tablets, for the error message.
+
+    Returns
+    -------
+    int
+        Index of the API along the species axis of the mass fractions of
+        the tablets, ``press.result.mass_frac``.
+
+    Raises
+    ------
+    PharmaPyTypeError
+        If ``press`` is not a ``TabletPress``.
+    PharmaPySpecificationError
+        If the press has not been solved.
+    PharmaPyValueError
+        If ``api`` is not a species of the press.
+    """
+    if not isinstance(press, TabletPress):
+        raise PharmaPyTypeError(
+            "'press' must be a PharmaPy TabletPress; got "
+            f'{type(press).__name__}.')
+    if getattr(press, 'result', None) is None:
+        raise PharmaPySpecificationError(
+            'The press has no tablets yet: solve it before asking for '
+            f'{quantity} of its tablets.')
+    if api not in press.name_species:
+        raise PharmaPyValueError(
+            f"'api' must be one of the species of the press, "
+            f'{press.name_species}; got {api!r}.')
+
+    return press.name_species.index(api)
 
 
 class ParticlePopulation:
@@ -293,34 +434,9 @@ class ParticlePopulation:
         of ``(moments[6] / moments[3]) ** (1 / 3)`` [m], which the
         constructor takes.
         """
-        if not isinstance(solid, SolidPhase):
-            raise PharmaPyTypeError(
-                "'solid' must be a PharmaPy SolidPhase; got "
-                f'{type(solid).__name__}.')
-
-        grid = getattr(solid, 'x_distrib', None)
-        numbers = getattr(solid, 'distrib', None)
-        if grid is None or numbers is None:
-            raise PharmaPySpecificationError(
-                'The solid phase has no size distribution: it needs both '
-                "'x_distrib' and 'distrib'. Give the D[6,3] of a phase "
-                'that is described otherwise to ParticlePopulation.')
-
-        numbers = np.asarray(numbers, dtype=float)  # [#/um]
-        if np.any(numbers < 0):
-            raise PharmaPyValueError(
-                'The number distribution of the solid phase has negative '
-                f'values, down to {numbers.min():g} against a largest '
-                f'value of {numbers.max():g} #/um. Correct the '
-                'distribution and give its sizes and volume fractions to '
-                'ParticlePopulation.from_distribution.')
-        if not np.any(numbers > 0):
-            raise PharmaPyValueError(
-                'The solid phase holds no particles: its number '
-                'distribution is zero at every size.')
-
-        sizes = np.asarray(grid, dtype=float) * METRE_PER_MICROMETRE  # [m]
-        fractions = solid.convert_distribution(num_distr=numbers)  # [-]
+        sizes, fractions = _phase_distribution(
+            solid, 'Give the D[6,3] of a phase that is described otherwise '
+            'to ParticlePopulation.', 'ParticlePopulation.from_distribution')
 
         return cls.from_distribution(sizes, fractions,
                                      float(solid.getDensity()), solid.kv)
@@ -564,24 +680,10 @@ class ContentUniformity:
         time. A composition that changes along the profile adds to the
         variation among the tablets of a batch, and is not part of it.
         """
-        if not isinstance(press, TabletPress):
-            raise PharmaPyTypeError(
-                "'press' must be a PharmaPy TabletPress; got "
-                f'{type(press).__name__}.')
-
-        result = getattr(press, 'result', None)
-        if result is None:
-            raise PharmaPySpecificationError(
-                'The press has no tablets yet: solve it before asking for '
-                'the content uniformity of its tablets.')
-        if api not in press.name_species:
-            raise PharmaPyValueError(
-                f"'api' must be one of the species of the press, "
-                f'{press.name_species}; got {api!r}.')
-
+        column = _api_column(press, api, 'the content uniformity')
+        result = press.result
         tablet_mass = np.array(result.tablet_mass, dtype=float)  # [kg]
-        api_fraction = np.array(
-            result.mass_frac, dtype=float)[:, press.name_species.index(api)]
+        api_fraction = np.array(result.mass_frac, dtype=float)[:, column]
 
         return {
             'time': np.array(result.time, dtype=float),
