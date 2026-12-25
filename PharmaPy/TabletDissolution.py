@@ -6,15 +6,18 @@ dissolution of the crystals under sink conditions.
 
 import math
 import sys
-from typing import Sequence, Tuple, Union
+from typing import Callable, Dict, Sequence, Tuple, Union
 
 import numpy as np
 from scipy.optimize import brentq
 
 from PharmaPy.Errors import PharmaPyTypeError, PharmaPyValueError
 from PharmaPy.Feeders import _require_finite
+from PharmaPy.Phases import SolidPhase
 from PharmaPy.RollerCompactors import _require_values
-from PharmaPy.TabletQuality import _volume_distribution
+from PharmaPy.TabletPresses import TabletPress
+from PharmaPy.TabletQuality import (_api_column, _phase_distribution,
+                                    _volume_distribution)
 
 # [m], exact: one micrometre. Size at which the rate coefficient of a
 # crystal is stated. Yang et al. (2026, Int. J. Pharm. 701:127084) write
@@ -32,6 +35,10 @@ QUADRATURE_NODES = 64
 # Design choice: it is below the accuracy of the dissolved fraction with
 # ``QUADRATURE_NODES``, so that the root finding adds no error of its own.
 TIME_RTOL = 1.0e-9
+# Release laws of ``SinkDissolution`` by name: the wetting front of
+# Ferdoush and Gonzalez (2024, Int. J. Pharm. 664:124635) and the
+# first-order release of Yang et al. (2026).
+RELEASE_LAWS = ('wetting_front', 'first_order')
 
 
 def exponential_capillary_radius(porosity: Union[float, np.ndarray],
@@ -610,6 +617,66 @@ class CrystalDissolution:
                 f'crystal dissolves in a finite time; got {exponent!r}.')
         self.exponent = power  # [-]
 
+    @classmethod
+    def from_solid_phase(cls, solid: SolidPhase, rate_coefficient: float,
+                         exponent: float = 0.0,
+                         reference_size: float = REFERENCE_SIZE
+                         ) -> 'CrystalDissolution':
+        """Describe the crystals of a solid phase by its distribution.
+
+        The sizes are the grid of the phase and the fractions of the
+        volume follow from its number distribution with
+        ``SolidPhase.convert_distribution``.
+
+        Parameters
+        ----------
+        solid : PharmaPy.Phases.SolidPhase
+            Crystals of the drug, with a size grid ``x_distrib`` [um] and
+            a number distribution ``distrib`` [#/um] on it, such as the
+            crystals that leave a crystallizer.
+        rate_coefficient : float
+            Rate at which a crystal of ``reference_size`` shrinks [m/s].
+        exponent : float, optional
+            Exponent of the size in the rate [-], below one. Default zero.
+        reference_size : float, optional
+            Size at which ``rate_coefficient`` is the rate [m]. Default
+            ``REFERENCE_SIZE``.
+
+        Returns
+        -------
+        CrystalDissolution
+            The crystals of the phase and their dissolution.
+
+        Raises
+        ------
+        PharmaPyTypeError
+            If ``solid`` is not a ``SolidPhase``.
+        PharmaPySpecificationError
+            If the phase has no size distribution, as a phase that is
+            described by its moments or by its mass alone.
+        PharmaPyValueError
+            If the number distribution has a negative value or is zero at
+            every size, or if a parameter of the rate is outside its
+            range; see the class docstring.
+
+        Notes
+        -----
+        The rate coefficient must be that of the measure of size of the
+        grid of the phase. The crystals are taken to reach the tablet
+        with the sizes of the phase: a change of size in the units between
+        the two is for the user to apply to the phase.
+
+        A negative number density is refused, not set to zero; see
+        ``PharmaPy.TabletQuality.ParticlePopulation.from_solid_phase``.
+        """
+        sizes, fractions = _phase_distribution(
+            solid, 'Give the sizes and volume fractions of a phase that is '
+            'described otherwise to CrystalDissolution.',
+            'CrystalDissolution')
+
+        return cls(sizes, fractions, rate_coefficient, exponent,
+                   reference_size)
+
     def _transformed(self) -> Tuple[np.ndarray, float]:
         """Return the sizes and the rate in the variable that is linear.
 
@@ -825,3 +892,275 @@ class DissolvingTablet:
                 0.0, end, xtol=sys.float_info.min, rtol=TIME_RTOL)
 
         return times[()]
+
+
+class SinkDissolution:
+    """Dissolution of tablets in a liquid that stays far from saturation.
+
+    Gathers what turns a tablet into a ``DissolvingTablet``: the crystals
+    of the drug, the liquid, and the laws of the capillary radius and of
+    the release. For a flat-faced cylindrical tablet::
+
+        radius = capillary_radius(porosity)
+        coefficient = penetration_coefficient(
+            radius, surface_tension, contact_angle, viscosity)
+        volume = pi * diameter ** 2 / 4 * height
+
+    With a ``release`` of 'wetting_front' the tablet releases its drug as
+    ``WettingFront(coefficient, diameter, height)``, the model of Ferdoush
+    and Gonzalez (2024, Int. J. Pharm. 664:124635). With 'first_order' it
+    does as ``FirstOrderRelease(coefficient, porosity * volume)``, the
+    model of Yang et al. (2026, Int. J. Pharm. 701:127084) for tablets
+    made by direct compression.
+
+    Parameters
+    ----------
+    crystals : CrystalDissolution
+        Crystals of the drug and their dissolution as loose crystals.
+    capillary_radius : callable
+        Law of the effective capillary radius of the pores of a tablet
+        [m] as a function of its porosity [-]:
+        ``exponential_capillary_radius`` or
+        ``kozeny_carman_capillary_radius`` with their parameters bound by
+        ``functools.partial``, or another function of the porosity.
+    surface_tension : float
+        Surface tension of the liquid [N/m].
+    contact_angle : float
+        Contact angle between the liquid and the tablet [rad], from zero
+        to below ``pi / 2``.
+    viscosity : float
+        Dynamic viscosity of the liquid [Pa s].
+    solubility : float
+        Mass of the drug that saturates a volume of the liquid [kg/m**3].
+    medium_volume : float
+        Volume of the liquid in which one tablet dissolves [m**3].
+    release : {'wetting_front', 'first_order'}, optional
+        Law of the release of the drug from the tablet. Default
+        'wetting_front'.
+
+    Raises
+    ------
+    PharmaPyTypeError
+        If ``crystals`` is not a ``CrystalDissolution`` or
+        ``capillary_radius`` is not callable.
+    PharmaPyValueError
+        If a property of the liquid is not finite or is not positive, if
+        the contact angle is outside zero to below ``pi / 2``, or if
+        ``release`` is not one of ``RELEASE_LAWS``.
+
+    Notes
+    -----
+    The solubility and the volume of the liquid do not change the
+    dissolved fraction: they say through ``saturation_ratio`` whether the
+    liquid stays far from saturation, which the model assumes.
+
+    The parameters of a capillary radius law are fitted to dissolution
+    profiles with one release law and one contact angle, and hold with
+    those.
+    """
+
+    def __init__(self, crystals: CrystalDissolution,
+                 capillary_radius: Callable[[float], float],
+                 surface_tension: float, contact_angle: float,
+                 viscosity: float, solubility: float, medium_volume: float,
+                 release: str = 'wetting_front') -> None:
+        """Store the crystals, the liquid and the laws; see the class."""
+        if not isinstance(crystals, CrystalDissolution):
+            raise PharmaPyTypeError(
+                "'crystals' must be a CrystalDissolution; got "
+                f'{type(crystals).__name__}.')
+        if not callable(capillary_radius):
+            raise PharmaPyTypeError(
+                "'capillary_radius' must be a function of the porosity, "
+                'such as functools.partial(exponential_capillary_radius, '
+                '...); got '
+                f'{type(capillary_radius).__name__}.')
+        if release not in RELEASE_LAWS:
+            raise PharmaPyValueError(
+                f"'release' must be one of {RELEASE_LAWS}; got "
+                f'{release!r}.')
+
+        self.crystals = crystals
+        self.capillary_radius = capillary_radius
+        self.surface_tension = surface_tension  # [N/m]
+        self.contact_angle = contact_angle  # [rad]
+        self.viscosity = viscosity  # [Pa s]
+        # The penetration coefficient of a pore of one metre checks the
+        # three properties above.
+        penetration_coefficient(1.0, surface_tension, contact_angle,
+                                viscosity)
+        self.solubility = _require_finite('solubility',
+                                          solubility)  # [kg/m**3]
+        self.medium_volume = _require_finite('medium_volume',
+                                             medium_volume)  # [m**3]
+        self.release = release
+
+    def tablet(self, diameter: float, height: float, porosity: float
+               ) -> DissolvingTablet:
+        """Build the dissolution of a flat-faced cylindrical tablet.
+
+        Parameters
+        ----------
+        diameter : float
+            Diameter of the dry tablet [m].
+        height : float
+            Height of the dry tablet [m].
+        porosity : float
+            Porosity of the tablet [-], above zero and below one.
+
+        Returns
+        -------
+        DissolvingTablet
+            The tablet with the crystals and the release of this model.
+
+        Raises
+        ------
+        PharmaPyValueError
+            If a parameter is not finite or is outside its range, or if
+            the capillary radius law refuses the porosity or returns a
+            radius that is not finite or is not positive.
+        """
+        span = _require_finite('diameter', diameter)  # [m]
+        rise = _require_finite('height', height)  # [m]
+        void = _require_finite('porosity', porosity)  # [-]
+        if void >= 1:
+            raise PharmaPyValueError(
+                "'porosity' is a volume fraction and must be below 1; got "
+                f'{porosity!r}.')
+
+        coefficient = penetration_coefficient(
+            self.capillary_radius(void), self.surface_tension,
+            self.contact_angle, self.viscosity)  # [m**2/s]
+        if self.release == 'wetting_front':
+            release = WettingFront(coefficient, span, rise)
+        else:
+            pore_volume = void * math.pi * span ** 2 / 4 * rise  # [m**3]
+            release = FirstOrderRelease(coefficient, pore_volume)
+
+        return DissolvingTablet(self.crystals, release)
+
+    def saturation_ratio(self, dose: Union[float, np.ndarray]
+                         ) -> Union[float, np.ndarray]:
+        """Evaluate the dose of a tablet over what saturates the liquid.
+
+        Parameters
+        ----------
+        dose : float or numpy.ndarray
+            Mass of the drug of a tablet [kg], not negative, any shape.
+
+        Returns
+        -------
+        float or numpy.ndarray
+            ``dose / (solubility * medium_volume)`` [-], with the shape of
+            ``dose``.
+
+        Raises
+        ------
+        PharmaPyValueError
+            If a dose is not finite or is negative.
+
+        Notes
+        -----
+        The ratio is the concentration of the drug over its solubility
+        once the tablet has dissolved, the largest value of the test. The
+        rate of Yang et al. (2026, Int. J. Pharm. 701:127084, Eq. 6)
+        carries the factor ``1 - concentration / solubility``, which this
+        model takes as one: the model overstates the rate of the crystals
+        by at most this ratio. A ratio of one or more is a dose that the
+        liquid cannot dissolve.
+        """
+        mass = _require_values('dose', dose)  # [kg]
+
+        return mass / (self.solubility * self.medium_volume)
+
+    def tablet_profile(self, press: TabletPress, api: str,
+                       test_time: Sequence[float]) -> Dict[str, np.ndarray]:
+        """Evaluate the dissolution of the tablets of a press.
+
+        The tablets that the press makes at each time of its last solve
+        are taken as flat-faced cylinders of the diameter of the die, with
+        the porosity that the press reports after ejection::
+
+            porosity = 1 - tablet_density
+            volume = tablet_mass / (true_density * tablet_density)
+            height = volume / punch_area
+
+        where ``true_density`` is the density of the solid of the tablets
+        [kg/m**3] at their composition.
+
+        Parameters
+        ----------
+        press : PharmaPy.TabletPresses.TabletPress
+            Solved press. Its ``result`` holds the mass of a tablet [kg],
+            the mass fractions of the tablets [-] and their relative
+            density after ejection [-] at the times of its last solve [s].
+        api : str
+            Name of the species of the press that is the drug.
+        test_time : sequence of float
+            Times since a tablet met the liquid at which its dissolved
+            fraction is reported [s], not negative, shape
+            (num_test_times,).
+
+        Returns
+        -------
+        dict of str to numpy.ndarray
+            Five arrays of shape (num_times,): ``time`` [s], the times of
+            the press; ``dose``, the mass of the drug of a tablet [kg];
+            ``saturation_ratio`` [-], see ``saturation_ratio``;
+            ``porosity`` [-] and ``height`` [m] of the tablets. And
+            ``dissolved_fraction`` [-] with shape
+            (num_times, num_test_times): the dissolved fraction of the
+            drug of the tablets made at each time of the press, along its
+            first axis, at each of ``test_time``, along its second.
+
+        Raises
+        ------
+        PharmaPyTypeError
+            If ``press`` is not a ``TabletPress``.
+        PharmaPySpecificationError
+            If the press has not been solved.
+        PharmaPyValueError
+            If ``api`` is not a species of the press, if ``test_time`` is
+            not one-dimensional or holds a time that is not finite or is
+            negative, or if the capillary radius law refuses the porosity
+            of the tablets.
+
+        Notes
+        -----
+        The tablet is taken to recover along its axis only, so that it
+        keeps the diameter of the die, and a tablet from punches with
+        cups is replaced by the flat-faced cylinder of its volume.
+
+        The drug of every tablet is taken to be the crystals of this
+        model, whatever the composition of the tablet.
+        """
+        column = _api_column(press, api, 'the dissolution')
+        instants = _require_values('test_time', test_time)  # [s]
+        if instants.ndim != 1:
+            raise PharmaPyValueError(
+                "'test_time' must be one-dimensional; got an array of "
+                f'shape {instants.shape}.')
+
+        result = press.result
+        tablet_mass = np.array(result.tablet_mass, dtype=float)  # [kg]
+        mass_frac = np.array(result.mass_frac, dtype=float)  # [-]
+        relative_density = np.array(result.tablet_density,
+                                    dtype=float)  # [-]
+        true_density = press.Outlet.getDensity(
+            mass_frac=mass_frac)  # [kg/m**3]
+        volume = tablet_mass / (true_density * relative_density)  # [m**3]
+        height = volume / press.tooling.punch_area  # [m]
+        porosity = 1 - relative_density  # [-]
+        dose = mass_frac[:, column] * tablet_mass  # [kg]
+
+        dissolved = np.empty((height.size, instants.size))  # [-]
+        for row, (rise, void) in enumerate(zip(height, porosity)):
+            dissolved[row] = self.tablet(
+                press.tooling.die_diameter, rise,
+                void).dissolved_fraction(instants)
+
+        return {
+            'time': np.array(result.time, dtype=float), 'dose': dose,
+            'saturation_ratio': self.saturation_ratio(dose),
+            'porosity': porosity, 'height': height,
+            'dissolved_fraction': dissolved}

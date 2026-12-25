@@ -180,7 +180,9 @@ def test_population_refuses_a_phase_without_distribution(path, description):
     solid = SolidPhase(path, mass_frac=PURE_A, **description)
 
     with pytest.raises(PharmaPySpecificationError,
-                       match='has no size distribution'):
+                       match=r'has no size distribution.*Give the D\[6,3\] '
+                             'of a phase that is described otherwise to '
+                             'ParticlePopulation'):
         ParticlePopulation.from_solid_phase(solid)
 
 
@@ -196,7 +198,9 @@ def test_population_refuses_a_negative_number_density(path):
     undershoot[2] = -5.0e7
 
     with pytest.raises(PharmaPyValueError,
-                       match='negative values, down to -5e'):
+                       match='negative values, down to -5e.*volume '
+                             'fractions to '
+                             r'ParticlePopulation\.from_distribution\.$'):
         ParticlePopulation.from_solid_phase(_crystals(path, undershoot))
 
 
@@ -258,7 +262,9 @@ def test_profile_refuses_a_press_that_was_not_solved(path):
     press.Phases = _charge(path, CHARGE_API_FRACTION, mass=CHARGE_MASS)
 
     with pytest.raises(PharmaPySpecificationError,
-                       match='The press has no tablets yet'):
+                       match='The press has no tablets yet: solve it before '
+                             'asking for the content uniformity of its '
+                             'tablets'):
         ContentUniformity(API_PARTICLE_MASS).tablet_profile(press, 'A')
 
 
