@@ -33,6 +33,58 @@ SPHERE_SHAPE_FACTOR = math.pi / 6
 FRACTION_SUM_ATOL = 1e-6
 
 
+def _volume_distribution(sizes: Sequence[float],
+                         volume_fractions: Sequence[float]
+                         ) -> Tuple[np.ndarray, np.ndarray]:
+    """Return a size distribution by volume as arrays after checks.
+
+    Parameters
+    ----------
+    sizes : sequence of float
+        Particle sizes in one unit of length, shape (num_sizes,), in any
+        order.
+    volume_fractions : sequence of float
+        Fraction of the volume of the particles at each size [-], shape
+        (num_sizes,), which sum to one.
+
+    Returns
+    -------
+    lengths : numpy.ndarray
+        ``sizes`` as a float array in their unit, shape (num_sizes,).
+    fractions : numpy.ndarray
+        ``volume_fractions`` as a float array [-], shape (num_sizes,).
+
+    Raises
+    ------
+    PharmaPyValueError
+        If a size or a fraction is not finite or is negative, if the two
+        are not one-dimensional with one fraction per size, or if the
+        fractions do not sum to one within ``FRACTION_SUM_ATOL``.
+    """
+    lengths = _require_values('sizes', sizes)  # unit of ``sizes``
+    fractions = _require_values('volume_fractions',
+                                volume_fractions)  # [-]
+
+    if lengths.ndim != 1 or lengths.size == 0:
+        raise PharmaPyValueError(
+            "'sizes' must be a one-dimensional sequence with at least one "
+            f'size; got shape {lengths.shape}.')
+    if fractions.shape != lengths.shape:
+        raise PharmaPyValueError(
+            "'volume_fractions' must have one fraction per size, shape "
+            f'{lengths.shape}; got shape {fractions.shape}.')
+
+    total = float(fractions.sum())  # [-]
+    if abs(total - 1.0) > FRACTION_SUM_ATOL:
+        raise PharmaPyValueError(
+            f"'volume_fractions' must sum to one; they sum to {total:g}. "
+            'Divide them by their sum if they are in percent or are '
+            'densities, after checking that no part of the distribution '
+            'is missing.')
+
+    return lengths, fractions
+
+
 def weighted_mean_size(sizes: Sequence[float],
                        volume_fractions: Sequence[float]) -> float:
     """Evaluate the D[6,3] mean size of a size distribution by volume.
@@ -74,26 +126,7 @@ def weighted_mean_size(sizes: Sequence[float],
     at 100 um over fines gives a D[6,3] of 36.8 um (Hilden et al., 2012,
     "Method Validation Considerations").
     """
-    lengths = _require_values('sizes', sizes)  # unit of ``sizes``
-    fractions = _require_values('volume_fractions',
-                                volume_fractions)  # [-]
-
-    if lengths.ndim != 1 or lengths.size == 0:
-        raise PharmaPyValueError(
-            "'sizes' must be a one-dimensional sequence with at least one "
-            f'size; got shape {lengths.shape}.')
-    if fractions.shape != lengths.shape:
-        raise PharmaPyValueError(
-            "'volume_fractions' must have one fraction per size, shape "
-            f'{lengths.shape}; got shape {fractions.shape}.')
-
-    total = float(fractions.sum())  # [-]
-    if abs(total - 1.0) > FRACTION_SUM_ATOL:
-        raise PharmaPyValueError(
-            f"'volume_fractions' must sum to one; they sum to {total:g}. "
-            'Divide them by their sum if they are in percent or are '
-            'densities, after checking that no part of the distribution '
-            'is missing.')
+    lengths, fractions = _volume_distribution(sizes, volume_fractions)
 
     return float(np.sum(fractions * lengths ** 3) ** (1 / 3))
 
