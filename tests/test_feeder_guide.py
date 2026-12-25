@@ -18,8 +18,9 @@ pytestmark = pytest.mark.integration
 ROOT = Path(__file__).resolve().parents[1]
 PAGE = ROOT / 'doc/online_docs/examples/loss_in_weight_feeder.rst'
 INDEX = ROOT / 'doc/online_docs/examples/index.rst'
-# Directives of the page: feed factor, discharge, refill, flowsheet.
-NUM_BLOCKS = 4  # [-]
+# Directives of the page: feed factor, discharge, refill, flowsheet, screw
+# speeds of Fig. 4.
+NUM_BLOCKS = 5  # [-]
 
 # Feed factor of the page, Shahab et al. (2026), Table A.5, with the
 # densities in the order of the authors' implementation.
@@ -161,6 +162,16 @@ def test_discharge_delivers_what_the_hopper_loses(page_run):
     # Guard against a vacuous pass: about 2.5 kg left the hopper.
     assert lost > 2.4
     assert delivered == pytest.approx(lost, abs=BALANCE_ATOL)
+
+
+def test_gains_are_those_of_the_authors_in_si(page_run):
+    # 3.0 rpm/(kg/h) and 5.0 rpm/(kg/h)/s: 3.0 rev in 60 s per 1 kg in
+    # 3600 s is 180 rev/kg.
+    namespace, _ = page_run
+    unit = namespace['discharge']
+    assert unit.proportional_gain == pytest.approx(180.0, rel=ALGEBRAIC_RTOL)
+    assert unit.integral_gain == pytest.approx(INTEGRAL_GAIN,
+                                               rel=ALGEBRAIC_RTOL)
 
 
 def test_refill_closes_the_hopper_balance(page_run):

@@ -10,6 +10,7 @@ composition, temperature and solid density enter. Runs on SciPy, without
 Assimulo, in well under a second per test.
 """
 
+import json
 import re
 
 import numpy as np
@@ -22,6 +23,7 @@ from PharmaPy.Errors import (PharmaPySpecificationError, PharmaPyTypeError,
 from PharmaPy.Feeders import FeedFactor, LossInWeightFeeder
 from PharmaPy.Phases import LiquidPhase, SolidPhase
 from PharmaPy.Streams import SolidStream
+from PharmaPy.ThermoModule import MissingPropertyError
 
 pytestmark = pytest.mark.unit
 
@@ -41,6 +43,9 @@ CHARGE_FRACTIONS = [0.1, 0.9, 0.0, 0.0, 0.0]  # [-], mass fractions
 CHARGE_MASS = 5.0  # [kg]
 CHARGE_TEMP = 310.0  # [K]
 CHARGE_PRES = 9.0e4  # [Pa]
+# A coarse size distribution: two bins of unequal weight.
+BIN_SIZES = [40.0, 80.0]  # [um]
+BIN_WEIGHTS = [0.1, 0.9]  # [-]
 
 # Constant-feed-factor case: a law with zero decay delivers its minimum at
 # every hopper mass. Unequal gains, so swapping them is caught.
@@ -362,6 +367,30 @@ def test_setpoint_change_between_solves(path):
     assert feeder.result.mass_flow[0] < before['mass_flow']
 
 
+def test_stopped_feeder_takes_no_powder_back(path):
+    """The screw never turns backwards, in the balance or the report.
+
+    After a cut to zero from steady flow the commanded speed decays to zero,
+    where the solver may step to either side of it.
+    """
+    feeder = _constant_feeder(path)
+    feeder.solve_unit(runtime=60.0)
+    feeder.mass_flow_setpoint = 0.0
+    feeder.solve_unit(runtime=100.0)
+    feeder.solve_unit(runtime=300.0)
+
+    assert np.all(feeder.result.screw_speed >= 0)
+    assert np.all(feeder.result.mass_flow >= 0)
+    assert feeder.Outlet.mass_flow >= 0
+
+    # Kp * F_set + I = -0.7 rev/s: the hopper keeps its mass, and the
+    # integral term recovers at Ki * F_set.
+    feeder.mass_flow_setpoint = SETPOINT
+    rates = feeder.unit_model(0.0, np.array([CHARGE_MASS, -1.0, 0.0]))
+    np.testing.assert_allclose(rates, [0.0, INTEGRAL_GAIN * SETPOINT, 0.0],
+                               rtol=ALGEBRAIC_RTOL, atol=0.0)
+
+
 def test_empty_hopper_is_refused_and_leaves_feeder_unchanged(path):
     small_charge = 0.05  # [kg], lasts about half a minute
     empty_time = brentq(
@@ -479,6 +508,170 @@ def test_size_distribution_follows_hopper_and_outlet(path):
             outlet.distrib, charge_density * final_flow / CHARGE_MASS,
             rtol=ALGEBRAIC_RTOL)
         np.testing.assert_array_equal(outlet.x_distrib, sizes)
+
+
+def _bin_population(path, mass=CHARGE_MASS):
+    """Build a charge of two size bins of unequal weight.
+
+    Parameters
+    ----------
+    path : str
+        Property database.
+    mass : float, optional
+        Powder mass [kg].
+
+    Returns
+    -------
+    SolidPhase
+        Powder whose distribution [#/um] and moments [m**n] agree with its
+        mass.
+    """
+    return _charge(path, mass=mass, distrib=BIN_WEIGHTS,
+                   x_distrib=BIN_SIZES)
+
+
+def test_moments_follow_hopper_and_outlet(path):
+    """A charge known by its moments alone scales like a distribution."""
+    moments = _bin_population(path).moments  # [m**n]
+    feeder = _constant_feeder(path)
+    feeder.Phases = _charge(path, moments=moments)
+
+    for runtime in (10.0, 25.0):  # [s]
+        feeder.solve_unit(runtime=runtime)
+
+        powder, outlet = feeder.Solid_1, feeder.Outlet
+        final_mass = feeder.result.mass[-1]  # [kg]
+        final_flow = feeder.result.mass_flow[-1]  # [kg/s]
+        assert powder.mass == final_mass
+        np.testing.assert_allclose(powder.moments,
+                                   moments * final_mass / CHARGE_MASS,
+                                   rtol=ALGEBRAIC_RTOL)
+        assert outlet.mass_flow == final_flow
+        np.testing.assert_allclose(outlet.moments,
+                                   moments * final_flow / CHARGE_MASS,
+                                   rtol=ALGEBRAIC_RTOL)
+        # Mass flow of the moment rates: density times kv times the third.
+        assert (outlet.getDensity() * outlet.kv * outlet.moments[3]
+                == pytest.approx(final_flow, rel=ALGEBRAIC_RTOL))
+        assert outlet.distrib is None
+
+
+def _moments_with_bin_weights(path):
+    """Return a charge [kg] that keeps bin weights [-] unconverted."""
+    return _charge(path, moments=_bin_population(path).moments,
+                   distrib=BIN_WEIGHTS, x_distrib=BIN_SIZES)
+
+
+def _distribution_without_grid(path):
+    """Return a charge [kg] whose distribution [#/um] has no sizes."""
+    powder = _bin_population(path)
+    return _charge(path, moments=powder.moments, distrib=powder.distrib)
+
+
+def _mass_of_another_population(path):
+    """Return a charge [kg] with the moments [m**n] of half its mass."""
+    return _charge(
+        path, moments=_bin_population(path, 0.5 * CHARGE_MASS).moments)
+
+
+def _mass_changed_after_the_distribution(path):
+    """Return a charge [kg] with the distribution [#/um] of half of it."""
+    powder = _bin_population(path, 0.5 * CHARGE_MASS)
+    powder.updatePhase(mass=CHARGE_MASS)
+    return powder
+
+
+def _moments_up_to_the_second(path):
+    """Return a charge [kg] without the moment that gives its volume."""
+    return _charge(path, moments=_bin_population(path).moments[:3])
+
+
+@pytest.mark.parametrize('build, message', [
+    (_moments_with_bin_weights,
+     "'moments' and 'distrib' of the hopper charge describe different"),
+    (_distribution_without_grid, "needs a size grid 'x_distrib'"),
+    (_mass_of_another_population,
+     r'describe 2\.5 kg of powder, but its mass is 5 kg'),
+    (_mass_changed_after_the_distribution,
+     r'describe 2\.5 kg of powder, but its mass is 5 kg'),
+    (_moments_up_to_the_second, 'at least order three'),
+])
+def test_population_that_does_not_fit_the_mass_is_refused(path, build,
+                                                          message):
+    feeder = _constant_feeder(path)
+    feeder.solve_unit(runtime=12.0)
+    charged, snapshot = feeder.Solid_1, feeder.__original_phase__
+    outlet, mass = feeder.Outlet, charged.mass  # [kg]
+
+    with pytest.raises(PharmaPyValueError, match=message):
+        feeder.Phases = build(path)
+
+    assert feeder.Phases == [charged]
+    assert feeder.Solid_1 is charged
+    assert feeder.__original_phase__ is snapshot
+    assert feeder.Outlet is outlet
+    assert charged.mass == mass
+
+
+def test_moments_and_number_density_of_one_population_are_accepted(path):
+    powder = _bin_population(path)
+    feeder = _constant_feeder(path)
+    feeder.Phases = _charge(path, moments=powder.moments,
+                            distrib=powder.distrib, x_distrib=BIN_SIZES)
+
+    feeder.solve_unit(runtime=10.0)
+
+    assert feeder.Outlet.mass_flow == pytest.approx(
+        feeder.result.mass_flow[-1], rel=ALGEBRAIC_RTOL)
+
+
+def test_charge_without_a_solid_density_leaves_the_feeder_unchanged(
+        path, tmp_path):
+    with open(path, encoding='utf-8') as database:
+        properties = json.load(database)
+    del properties['B']['rho_solid']
+    incomplete = tmp_path / 'no_solid_density.json'
+    incomplete.write_text(json.dumps(properties), encoding='utf-8')
+    feeder = _constant_feeder(path)
+    charged, snapshot = feeder.Solid_1, feeder.__original_phase__
+
+    with pytest.raises(MissingPropertyError, match='rho_solid'):
+        feeder.Phases = _charge(str(incomplete))
+
+    assert feeder.Phases == [charged]
+    assert feeder.Solid_1 is charged
+    assert feeder.__original_phase__ is snapshot
+
+
+def test_solver_failure_leaves_the_feeder_unchanged(path):
+    """A step below the spacing of floating-point times fails in BDF.
+
+    Doubles near 1e12 s are 1.2e-4 s apart. The feeder at rest reaches that
+    time in a few steps, and the start-up of the flow then needs shorter
+    ones. The time has no physical meaning.
+    """
+    distant_time = 1e12  # [s]
+    feeder = _constant_feeder(path)
+    feeder.mass_flow_setpoint = 0.0
+    feeder.solve_unit(runtime=distant_time)
+    feeder.mass_flow_setpoint = SETPOINT
+    powder, result = feeder.Solid_1, feeder.result
+    outputs, outlet = feeder.outputs, feeder.Outlet
+
+    with pytest.raises(RuntimeError,
+                       match='The feeder integration failed: '):
+        feeder.solve_unit(runtime=2.0)
+
+    assert feeder.elapsed_time == distant_time
+    assert feeder.integral_term == 0.0
+    assert feeder.Solid_1 is powder
+    assert powder.mass == CHARGE_MASS
+    assert feeder.result is result
+    assert feeder.outputs is outputs
+    assert result.time[-1] == distant_time
+    assert result.mass_flow[-1] == 0.0
+    assert feeder.Outlet is outlet
+    assert outlet.mass_flow == 0.0
 
 
 def test_zero_runtime_reports_current_state(path):
