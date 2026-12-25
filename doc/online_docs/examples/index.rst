@@ -16,5 +16,6 @@ Examples
    roller_compactor
    ribbon_mill
    tablet_press
+   content_uniformity
    PFR_Batch_solved
    PharmaPy_guide
