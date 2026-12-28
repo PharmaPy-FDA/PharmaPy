@@ -75,6 +75,25 @@ This file gathers literature cited by PharmaPy source, tests, and documentation.
   models. Computers and Chemical Engineering, 107, 77-91.
   DOI: https://doi.org/10.1016/j.compchemeng.2017.02.030. Eq. 3, `FeedFactor`.
 
+## Powder Blending
+
+- Portillo, P. M.; Muzzio, F. J.; Ierapetritou, M. G. (2008). Using compartment
+  modeling to investigate mixing behavior of a continuous mixer. Journal of
+  Pharmaceutical Innovation, 3(3), 161-174.
+  DOI: https://doi.org/10.1007/s12247-008-9036-0. Origin of the compartment
+  description of a continuous blender.
+- Shahab, M.; Matsunami, K.; Nagy, Z. K.; Reklaitis, G. V. (2026). PharmaPy 2.0:
+  Dynamic process modeling and analysis of end-to-end continuous pharmaceutical
+  manufacturing. Computers and Chemical Engineering, 209, 109593.
+  DOI: https://doi.org/10.1016/j.compchemeng.2026.109593. Appendix B and Table
+  B.6, `ContinuousBlender` examples and tests.
+- Su, Q.; Moreno, M.; Giridhar, A.; Reklaitis, G. V.; Nagy, Z. K. (2017). A
+  systematic framework for process control design and risk analysis in
+  continuous pharmaceutical solid-dosage manufacturing. Journal of
+  Pharmaceutical Innovation, 12(4), 327-346.
+  DOI: https://doi.org/10.1007/s12247-017-9297-6. Eq. A18 and Table 3,
+  `ContinuousBlender` balances and rate parameters.
+
 ## Numerical Linear Algebra
 
 - Golub, G. H.; Van Loan, C. F. (2013). Matrix Computations, 4th ed. Johns
