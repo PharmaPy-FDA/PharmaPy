@@ -15,6 +15,7 @@ import json
 
 import numpy as np
 import pytest
+from scipy.integrate import trapezoid
 from scipy.linalg import expm
 
 from PharmaPy.Blenders import AxialRate, ContinuousBlender
@@ -468,6 +469,51 @@ def test_sampled_and_constant_inlets_add_up(path):
                    np.stack((expected_api, expected_excipient), axis=-1))
 
 
+@pytest.mark.parametrize('hold', [None, False, True])
+def test_sparse_reports_preserve_feeder_discharge(path, hold):
+    """Balance the guide charge through startup and either refill mode."""
+    charge = 5.0  # [kg], guide excipient charge
+    powder = [0.0, 1.0, 0.0, 0.0, 0.0]  # [-], pure excipient
+    refill = {}
+    # Stop just before the guide refill, or after it has finished.
+    reports = [0.0, 1000.0]  # [s]
+    if hold is not None:
+        refill = dict(refill_start_mass=REFILL_START_MASS,
+                      refill_stop_mass=REFILL_STOP_MASS,
+                      refill_mass_flow=REFILL_FLOW,
+                      hold_screw_speed_during_refill=hold)
+        reports = [1010.0, 1100.0]  # [s], inside and after refill
+    feeder = _feeder(path, EXCIPIENT_FLOW, charge, powder, **refill)
+    time, states = feeder.solve_unit(time_grid=reports)
+    np.testing.assert_array_equal(time, reports)
+    np.testing.assert_array_equal(feeder.result.time, reports)
+    if hold is not None:
+        assert 0 < states[0, 2] < states[-1, 2]
+
+    blender = _blender()
+    blender.Inlets = feeder.Outlet
+    # Integrate the outlet every 0.5 s as in the guide. Allow the same
+    # relative quadrature error as in the guide's mass balance.
+    step = 0.5  # [s]
+    grid = np.linspace(0.0, reports[-1], round(reports[-1] / step) + 1)  # [s]
+    blender.solve_unit(time_grid=grid)
+    discharge = charge + feeder.refilled_mass - feeder.Solid_1.mass  # [kg]
+    delivered = trapezoid(blender.result.mass_flow, grid)  # [kg]
+    assert delivered + blender.result.holdup[-1, 1] == pytest.approx(
+        discharge, rel=1e-4)
+
+    # Reporting must leave the entire transfer profile unchanged.
+    reference = _feeder(path, EXCIPIENT_FLOW, charge, powder, **refill)
+    reference.solve_unit(runtime=reports[-1])
+    np.testing.assert_array_equal(feeder.Outlet.time_upstream,
+                                  reference.result.time)
+    np.testing.assert_allclose(feeder.Outlet.y_inlet['mass_flow'],
+                               reference.result.mass_flow, rtol=SOLVE_RTOL)
+    np.testing.assert_allclose(states[-1], [
+        reference.Solid_1.mass, reference.integral_term,
+        reference.refilled_mass], rtol=SOLVE_RTOL)
+
+
 def test_feeders_with_a_refill_feed_the_blender(path):
     api_feeder = _feeder(path, API_FLOW, API_CHARGE,
                          [1.0, 0.0, 0.0, 0.0, 0.0])
@@ -601,6 +647,7 @@ def test_profile_may_start_before_the_blender_time(path):
 
 
 @pytest.mark.parametrize('times, mass_flow, mass_frac', [
+    ([], [], np.empty((0, 5))),
     ([0.0, 10.0], [1e-3], [[0.1, 0.9, 0, 0, 0]] * 2),
     ([0.0, 10.0], [1e-3, 1e-3], [[0.1, 0.9, 0, 0, 0]]),
     ([0.0, 10.0], [1e-3, 1e-3], [[0.1, 0.9, 0, 0]] * 2),
@@ -647,6 +694,29 @@ def test_profile_needs_flow_and_composition(path, profiles):
         blender.Inlets = stream
 
     assert blender.Inlets is None
+
+
+@pytest.mark.parametrize('sampled', [False, True])
+@pytest.mark.parametrize('fractions', [
+    [0.8, 0.8], [0.2, 0.3], [1.0, -0.1], [np.nan, 1.0], [1.0, np.inf]])
+def test_invalid_composition_cannot_change_total_flow(path, sampled,
+                                                       fractions):
+    """Recheck mutable streams, including a bad interior sample."""
+    blender = _blender(initial_holdup='steady_state')
+    flow = 0.001  # [kg/s], 1 g/s of a binary blend
+    stream = SolidStream(path, mass_flow=flow,
+                         mass_frac=[0.8, 0.2, 0.0, 0.0, 0.0])
+    if sampled:
+        stream = _sampled_stream(path, [0.0, 1.0, 2.0], [flow] * 3, [0.8] * 3)
+    blender.Inlets = stream
+    blender.solve_unit(runtime=0.0)
+    assert blender.Outlet.mass_flow == pytest.approx(flow, rel=SOLVE_RTOL)
+    row = stream.y_inlet['mass_frac'][1] if sampled else stream.mass_frac  # [-]
+    row[:2] = fractions
+    with pytest.raises(PharmaPyValueError, match='mass_frac'):
+        blender.solve_unit(runtime=0.0)
+    with pytest.raises(PharmaPyValueError, match='mass_frac'):
+        blender.Inlets = stream
 
 
 def test_profile_of_one_sample_is_a_constant_feed(path):
@@ -741,3 +811,15 @@ def test_species_without_a_solid_density_stays_absent(path, tmp_path):
                     mass_frac=[0.0, 0.999, 0.0, 0.0, 0.001])]
     with pytest.raises(MissingPropertyError, match='rho_solid'):
         blender.solve_unit(runtime=early_time)
+    assert blender.elapsed_time == 0.0
+    assert not blender._solved
+    np.testing.assert_array_equal(blender.compartment_mass, 0.0)
+    assert not hasattr(blender, 'result')
+    assert not hasattr(blender, 'outputs')
+    assert not hasattr(blender, 'Outlet')
+
+    blender.Inlets = constant
+    blender.solve_unit(runtime=early_time)
+    assert blender.elapsed_time == early_time
+    assert blender.Outlet.mass_flow > 0
+    np.testing.assert_array_equal(blender.result.holdup[:, 4], 0.0)

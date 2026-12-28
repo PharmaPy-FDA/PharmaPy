@@ -103,6 +103,12 @@ empty, as in Shahab et al. (2026). ``solve_unit`` takes a ``runtime`` or a
 ``time_grid`` [s], and a second call continues from the end of the first; the
 inlets and the blender speed can be changed in between.
 
+Inlet flows must be finite and nonnegative. Supply finite, nonnegative
+mass fractions that sum to one within roundoff whenever powder flows.
+The blender checks both constant streams and sampled profiles again at
+each solve. If validation, integration or outlet construction fails, the
+previous result and holdup remain available for a retry.
+
 .. testcode::
 
    API_FLOW = 1.0 / SECONDS_PER_HOUR  # [kg/s], 1 kg/h
@@ -152,6 +158,12 @@ flow. ``result`` holds the profiles ``time`` [s], ``compartment_mass`` [kg],
 ``holdup`` [kg] per species, ``mass_flow`` [kg/s] and ``mass_frac`` [-] of the
 outlet. ``Outlet`` is a ``SolidStream`` with the final flow and composition.
 
+At zero flow, the reported composition is a placeholder. It uses the
+composition of the powder fed over the solve, or the initial holdup during
+washout. Negative compartment masses within the solver's absolute tolerance
+are set to zero. A larger deficit stops the solve. During washout, once all
+compartment masses fall below that resolution, the blender reports empty.
+
 With ``initial_holdup="steady_state"`` the first solve starts from the holdup
 that its feed keeps unchanged, so that the start-up is skipped.
 
@@ -176,6 +188,11 @@ flow and composition. A blender that is given such outlets reads them at its
 own times, on the time axis it shares with the feeders: linearly between their
 samples, and at their last sample afterwards. The integration is restarted at
 every sample, so that a short disturbance of a feed is not stepped over.
+Even with a sparse feeder ``time_grid``, the feeder outlet carries all solver
+steps from the start of the solve, including the refill switches. Only the
+feeder's reports follow that grid. The blender outlet carries its reported
+samples, so use ``runtime`` or a grid that resolves the transient when passing
+the blend to another unit.
 
 Below, the excipient feeder is refilled after about 1000 s. The feeder values
 are those of the :doc:`loss_in_weight_feeder` page.
@@ -233,6 +250,41 @@ are those of the :doc:`loss_in_weight_feeder` page.
 The refill makes the excipient feeder overfeed for a few seconds. The blender
 spreads that disturbance over its residence time, so the blend shows less than
 half of it, together with a dip of its API fraction.
+
+Comparison with Fig. 5a
+~~~~~~~~~~~~~~~~~~~~~~~
+
+Shahab et al. (2026, p. 9, Fig. 5a) plot simulated **flows**. Reading the
+curves against the 200 s and 2 kg/h tick intervals gives these approximate
+landmarks. The guide values below use the two solved feeders above.
+
+.. list-table::
+   :header-rows: 1
+
+   * - Landmark
+     - Fig. 5a (approximate)
+     - Guide
+   * - Inflow and outflow first reach 8 kg/h
+     - 10 s and 35 s
+     - 9 s and 37 s
+   * - Inflow and outflow at 200 s
+     - Both 10 kg/h
+     - Both 10.00 kg/h
+   * - Inflow peak near the refill at 1000 s
+     - About 10.2 kg/h
+     - 10.09 kg/h
+   * - Outflow during the refill response
+     - Near 10 kg/h, with a much smaller rise
+     - Peak of 10.04 kg/h at 1033 s
+
+The guide refills over about 10 s. To approximate the abrupt refill in
+Fig. 4, change only ``refill_mass_flow`` from 0.2 to 20 kg/s, so the 2 kg
+rise takes about 0.1 s. The predicted inflow peak then rises to 10.19 kg/h
+and the outflow still peaks at 10.04 kg/h, about 4 s earlier. The guide
+also uses continuous PI control (see :doc:`loss_in_weight_feeder`). The
+plot supports the startup delay, settled throughput and damping. Its line
+width precludes a precise outlet peak comparison. The 9.96 % API minimum
+is a prediction of the guide model. Fig. 5a gives no composition data.
 
 Limits of the model
 -------------------
