@@ -67,7 +67,9 @@ def _rate_values(name: str, values: Union[float, Sequence[float]]
     return array
 
 
-def _present_fractions(mass_frac: np.ndarray) -> np.ndarray:
+def _present_fractions(mass_frac: np.ndarray,
+                       mass_flow: Optional[Union[float, np.ndarray]] = None
+                       ) -> np.ndarray:
     """Read the mass fractions of a powder with its absent species at zero.
 
     Parameters
@@ -75,12 +77,21 @@ def _present_fractions(mass_frac: np.ndarray) -> np.ndarray:
     mass_frac : numpy.ndarray
         Mass fractions as a phase stores them [-], species on the last
         axis.
+    mass_flow : float or numpy.ndarray, optional
+        Total flow [kg/s] per row, scalar for a constant inlet. If omitted,
+        require a composition for every row.
 
     Returns
     -------
     numpy.ndarray
         The mass fractions [-], same shape, with zero for every entry at
         or below the zero sentinel.
+
+    Raises
+    ------
+    PharmaPyValueError
+        If fractions are negative or nonfinite, or do not sum to one
+        within roundoff for powder in motion.
 
     Notes
     -----
@@ -89,7 +100,47 @@ def _present_fractions(mass_frac: np.ndarray) -> np.ndarray:
     a trace that the different rates of the species move away from the
     sentinel, and the outlet stream would then ask for its solid density.
     """
-    return np.where(mass_frac <= ZERO_SENTINEL, 0.0, mass_frac)
+    if not np.all(np.isfinite(mass_frac)) or np.any(mass_frac < 0):
+        raise PharmaPyValueError(
+            "Inlet 'mass_frac' must be finite and nonnegative.")
+    fractions = np.where(mass_frac <= ZERO_SENTINEL, 0.0, mass_frac)  # [-]
+    # Allow one machine epsilon per species for summation and one for
+    # dropping each possible sentinel. Never rescale a bad composition.
+    tolerance = 2 * fractions.shape[-1] * ZERO_SENTINEL  # [-]
+    flowing = True if mass_flow is None else mass_flow > 0
+    if np.any(flowing & (np.abs(fractions.sum(axis=-1) - 1) > tolerance)):
+        raise PharmaPyValueError(
+            "Inlet 'mass_frac' must sum to one at every positive mass flow.")
+    return fractions
+
+
+def _constant_species_flow(stream: SolidStream, num_species: int) -> np.ndarray:
+    """Validate a constant inlet at assignment and again at each solve.
+
+    Parameters
+    ----------
+    stream : SolidStream
+        Mutable inlet without a transfer profile.
+    num_species : int
+        Number of blender species [-].
+
+    Returns
+    -------
+    numpy.ndarray
+        Species flows [kg/s], shape (num_species,).
+
+    Raises
+    ------
+    PharmaPyValueError
+        If the flow or composition is invalid.
+    """
+    flow = _require_finite('mass_flow of an inlet', stream.mass_flow,
+                           strict=False)  # [kg/s]
+    fractions = np.asarray(stream.mass_frac, dtype=float)  # [-]
+    if fractions.shape != (num_species,):
+        raise PharmaPyValueError(
+            f"Inlet 'mass_frac' must have shape ({num_species},).")
+    return flow * _present_fractions(fractions, flow)
 
 
 def _species_flow_profile(stream: SolidStream, num_species: int
@@ -118,8 +169,8 @@ def _species_flow_profile(stream: SolidStream, num_species: int
     PharmaPyValueError
         If ``y_inlet`` lacks ``'mass_flow'`` or ``'mass_frac'``, their
         shapes are not (num_samples,) and (num_samples, num_species), the
-        times are not strictly increasing, or a value is not finite or is
-        negative.
+        times are empty or not strictly increasing, a value is not finite
+        or is negative, or a flowing composition does not sum to one.
     """
     sample_times = getattr(stream, 'time_upstream', None)
     if sample_times is None:
@@ -135,7 +186,8 @@ def _species_flow_profile(stream: SolidStream, num_species: int
     except (TypeError, KeyError, ValueError):
         times = mass_flow = mass_frac = np.array(np.nan)
 
-    valid = (times.ndim == 1 and mass_flow.shape == times.shape
+    valid = (times.ndim == 1 and times.size > 0
+             and mass_flow.shape == times.shape
              and mass_frac.shape == (times.size, num_species)
              and bool(np.all(np.isfinite(times)))
              and bool(np.all(np.diff(times) > 0))
@@ -148,9 +200,10 @@ def _species_flow_profile(stream: SolidStream, num_species: int
             "An inlet with 'time_upstream' must carry in 'y_inlet' a "
             "'mass_flow' [kg/s] of shape (num_samples,) and a 'mass_frac' "
             f'[-] of shape (num_samples, {num_species}), finite and not '
-            'negative, at finite, strictly increasing times [s].')
+            'negative, at one or more finite, strictly increasing times [s].')
 
-    return times, mass_flow[:, np.newaxis] * _present_fractions(mass_frac)
+    return times, mass_flow[:, np.newaxis] * _present_fractions(
+        mass_frac, mass_flow)
 
 
 class AxialRate:
@@ -373,7 +426,7 @@ class ContinuousBlender:
             If an inlet is not a ``SolidStream``.
         PharmaPyValueError
             If no inlet is given, the inlets do not share their species, a
-            mass flow is not finite or is negative, the profiles of an
+            mass flow or composition is invalid, the profiles of an
             inlet are malformed, or a rate has one value per species for
             another number of species.
         PharmaPyNonImplementedError
@@ -406,8 +459,6 @@ class ContinuousBlender:
                     'The inlets of a blender must share their species, in '
                     f'the same order; got {species} and '
                     f'{list(stream.name_species)}.')
-            _require_finite('mass_flow of an inlet', stream.mass_flow,
-                            strict=False)
             if stream.temp != first.temp or stream.pres != first.pres:
                 raise PharmaPyNonImplementedError(
                     'ContinuousBlender has no energy balance: its inlets '
@@ -418,7 +469,11 @@ class ContinuousBlender:
                 raise PharmaPyNonImplementedError(
                     'ContinuousBlender does not transport a particle size '
                     'distribution: give inlets without one.')
-            _species_flow_profile(stream, len(species))
+            if _species_flow_profile(stream, len(species)) is None:
+                _constant_species_flow(stream, len(species))
+            else:
+                _require_finite('mass_flow of an inlet', stream.mass_flow,
+                                strict=False)
 
         if self._Inlets is not None and species != self.name_species:
             raise PharmaPyValueError(
@@ -523,7 +578,7 @@ class ContinuousBlender:
         Raises
         ------
         PharmaPyValueError
-            If the profiles of an inlet are malformed.
+            If a flow, composition or profile is invalid.
         """
         num_species = len(self.name_species)
         constant = np.zeros(num_species)  # [kg/s]
@@ -531,8 +586,7 @@ class ContinuousBlender:
         for stream in self._Inlets:
             profile = _species_flow_profile(stream, num_species)
             if profile is None:
-                constant += stream.mass_flow * _present_fractions(
-                    np.asarray(stream.mass_frac, dtype=float))
+                constant += _constant_species_flow(stream, num_species)
             else:
                 sampled.append(profile)
 
@@ -710,10 +764,10 @@ class ContinuousBlender:
             so that there is nothing to blend.
         PharmaPyValueError
             If the time arguments or tolerances are invalid, a rate is out
-            of range at the blender speed, or the profiles of an inlet are
-            malformed.
+            of range at the blender speed, or an inlet flow, composition
+            or profile is invalid.
         RuntimeError
-            If the solver fails.
+            If the solver fails or a mass falls below minus ``atol``.
 
         Notes
         -----
@@ -775,15 +829,21 @@ class ContinuousBlender:
             time, states = self._integrate(
                 breaks, feeds, initial, report_times, forward, backward,
                 rtol, atol)
+            # Once the entire inventory is below the mass resolution in
+            # washout, dividing residuals would report a spurious blend.
+            if not np.any(feeds):
+                states[np.all(states <= atol, axis=1)] = 0.0
             # Trapezoids are exact for a feed that is linear between the
             # breaks.
             durations = np.diff(breaks)[:, np.newaxis]  # [s]
             fed = (0.5 * (feeds[1:] + feeds[:-1]) * durations).sum(
                 axis=0)  # [kg]
 
-        total_fed = fed.sum()  # [kg/s] or [kg]
-        feed_frac = fed / total_fed if total_fed > 0 \
-            else np.full(fed.size, np.nan)  # [-]
+        # During washout there may be no feed to define a composition
+        # for zero-flow rows. The initial inventory is then nonempty.
+        basis = fed if fed.sum() > 0 else initial.reshape(
+            self.num_compartments, -1).sum(axis=0)  # [kg/s] or [kg]
+        feed_frac = basis / basis.sum()  # [-]
         states = states.reshape(time.size, self.num_compartments, -1)
         self.retrieve_results(time, states, forward, feed_frac)
 
@@ -828,7 +888,7 @@ class ContinuousBlender:
         Raises
         ------
         RuntimeError
-            If the solver fails.
+            If the solver fails or a mass falls below minus ``atol``.
         """
         jacobian = self._jacobian(forward, backward)  # [1/s]
         segment_states = initial  # [kg]
@@ -858,6 +918,14 @@ class ContinuousBlender:
                     f'and {end:g} s: {solution.message}')
 
             segment_rows = solution.y.T  # [kg]
+            # Near zero the absolute tolerance sets the mass resolution.
+            # Reject larger deficits before advancing to another segment.
+            if np.any(segment_rows < -atol):
+                raise RuntimeError(
+                    'The blender integration produced a negative compartment '
+                    f'mass of {segment_rows.min():g} kg beyond '
+                    f'atol={atol:g} kg.')
+            np.maximum(segment_rows, 0.0, out=segment_rows)
             segment_states = segment_rows[-1]
             if report_times is None:
                 # A segment starts with the row that ended the one before.
@@ -884,8 +952,8 @@ class ContinuousBlender:
             Rate towards the outlet used in the solve [1/s], shape
             (num_species,).
         feed_frac : numpy.ndarray
-            Mass fractions of the powder fed during the solve [-], shape
-            (num_species,), NaN if none was fed.
+            Mass fractions of the powder fed during the solve, or of the
+            initial inventory if none was fed [-], shape (num_species,).
 
         Notes
         -----
@@ -902,8 +970,8 @@ class ContinuousBlender:
         A stream without flow has no composition. Where the outlet flow is
         zero, as at the start of an empty blender, ``mass_frac`` is the
         composition of the powder fed during the solve, so that the profile
-        is defined. An empty blender that is fed nothing is refused before
-        the solve, so there is always such a composition to report.
+        is defined. During washout the initial inventory supplies this
+        composition instead.
         """
         species_flow = forward * states[:, -1, :]  # [kg/s]
         mass_flow = species_flow.sum(axis=1)  # [kg/s]
@@ -916,22 +984,22 @@ class ContinuousBlender:
         profiles = {'time': time, 'compartment_mass': states,
                     'holdup': states.sum(axis=1), 'mass_flow': mass_flow,
                     'mass_frac': mass_frac}
-        self.result = DynamicResult(self.states_di, self.fstates_di,
-                                    **profiles)
-        self.outputs = profiles
-
-        self.compartment_mass = states[-1].copy()  # [kg]
-        self.elapsed_time = float(time[-1])  # [s]
-        self._solved = True
-
         first = self._Inlets[0]
         final_flow = float(mass_flow[-1])  # [kg/s]
-        self.Outlet = SolidStream(
+        outlet = SolidStream(
             first.path_data, temp=first.temp, pres=first.pres,
             mass_flow=final_flow, mass_frac=mass_frac[-1].copy(),
             temp_ref=first.temp_ref)
-        if not hasattr(self.Outlet, 'vol'):
+        if not hasattr(outlet, 'vol'):
             # A stream built from its composition gains a volume flow with
             # its mass flow.
-            self.Outlet.updatePhase(mass_flow=final_flow)
-        _attach_outlet_profile(self.Outlet, time, mass_flow, mass_frac)
+            outlet.updatePhase(mass_flow=final_flow)
+        _attach_outlet_profile(outlet, time, mass_flow, mass_frac)
+
+        self.result = DynamicResult(self.states_di, self.fstates_di,
+                                    **profiles)
+        self.outputs = profiles
+        self.Outlet = outlet
+        self.compartment_mass = states[-1].copy()  # [kg]
+        self.elapsed_time = float(time[-1])  # [s]
+        self._solved = True

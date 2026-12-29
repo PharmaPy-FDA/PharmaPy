@@ -212,7 +212,7 @@ def _attach_outlet_profile(stream: SolidStream, time: np.ndarray,
     stream : SolidStream
         Outlet stream, which holds the final mass flow and composition.
     time : numpy.ndarray
-        Reported times [s], shape (num_times,).
+        Transfer sample times [s], shape (num_times,).
     mass_flow : numpy.ndarray
         Mass flow at those times [kg/s], shape (num_times,).
     mass_frac : numpy.ndarray
@@ -981,7 +981,10 @@ class LossInWeightFeeder:
 
         The solver stops and restarts where a refill starts or stops. The
         states are continuous there and the hopper mass changes slope; with
-        ``runtime`` those times are among the reported ones.
+        ``runtime`` those times are among the reported ones. The outlet
+        always transfers the solver samples, including refill switches.
+        A ``time_grid`` selects only the reports in the result and return
+        values.
         """
         if self._Phases is None:
             raise PharmaPySpecificationError(
@@ -1016,11 +1019,12 @@ class LossInWeightFeeder:
         else:
             times, rows = [], []
 
+        reports = []
         remaining = report_times  # [s], not yet reported
         while segment_start < final_time:
             solution = solve_ivp(
                 self.unit_model, (segment_start, final_time), segment_states,
-                method=SOLVER_METHOD, t_eval=remaining,
+                method=SOLVER_METHOD, dense_output=remaining is not None,
                 events=self._switch_events(refilling),
                 args=(refilling, held), rtol=rtol, atol=atol)
 
@@ -1034,21 +1038,23 @@ class LossInWeightFeeder:
                     'Charge more powder, lower the mass-flow setpoint, '
                     'shorten the run or refill the hopper faster.')
 
-            # solve_ivp returns empty lists, not arrays, for a segment
-            # that holds none of the reporting times.
-            segment_times = np.asarray(solution.t, dtype=float)  # [s]
-            segment_rows = np.asarray(solution.y, dtype=float).reshape(
-                segment_states.size, -1).T  # [kg], [rev/s], [kg]
+            # Retain every solver step for transfer, counting each switch
+            # once even when no reports fall inside a refill.
+            first = 1 if times else 0
+            times.append(solution.t[first:])
+            rows.append(solution.y[:, first:].T)
             if held is not None:
-                # The integral term follows the hopper mass.
-                segment_rows[:, 1] = self._tracking_integral(
-                    segment_rows[:, 0], held)  # [rev/s]
-
-            # Without reporting times, a segment starts with the row that
-            # ended the one before it.
-            repeated = 1 if remaining is None and times else 0
-            times.append(segment_times[repeated:])
-            rows.append(segment_rows[repeated:])
+                rows[-1][:, 1] = self._tracking_integral(rows[-1][:, 0], held)
+            if remaining is not None:
+                count = remaining.searchsorted(solution.t[-1], side='right')
+                if count:
+                    # Hopper [kg], integral [rev/s], refill [kg].
+                    report = solution.sol(remaining[:count]).T
+                    if held is not None:
+                        report[:, 1] = self._tracking_integral(
+                            report[:, 0], held)  # [rev/s]
+                    reports.append(report)
+                    remaining = remaining[count:]
 
             if solution.status == 0:
                 break
@@ -1061,19 +1067,28 @@ class LossInWeightFeeder:
                     segment_states[0], held)  # [rev/s]
             refilling = not refilling
             held = self._held_speed(refilling, None, segment_states)
-            if remaining is not None:
-                remaining = remaining[remaining > segment_start]  # [s]
 
         time = np.concatenate(times)  # [s]
         states = np.concatenate(rows)  # [kg], [rev/s], [kg]
 
-        self.retrieve_results(time, states)
+        transfer = None
+        if reports:
+            flow = self._delivery(states[:, 0], states[:, 1])[2]  # [kg/s]
+            transfer = time, flow  # [s], [kg/s]
+            time = report_times.copy()  # [s]
+            states = np.concatenate(reports)  # [kg], [rev/s], [kg]
+            # Use the actual end state on both grids, without interpolation.
+            states[-1] = rows[-1][-1]
+
+        self.retrieve_results(time, states, transfer)
         self.refilling = refilling
         self.held_screw_speed = held
 
         return time, states
 
-    def retrieve_results(self, time: np.ndarray, states: np.ndarray) -> None:
+    def retrieve_results(self, time: np.ndarray, states: np.ndarray,
+                         transfer: Optional[Tuple[np.ndarray, np.ndarray]] = None
+                         ) -> None:
         """Publish a solved segment and commit its final state.
 
         Parameters
@@ -1083,6 +1098,10 @@ class LossInWeightFeeder:
         states : numpy.ndarray
             Hopper mass [kg], integral term [rev/s] and refilled mass [kg],
             shape (num_times, 3).
+        transfer : tuple of numpy.ndarray, optional
+            Solver times [s] and discharge rates [kg/s], both of shape
+            (num_steps,), when reports use a separate grid. Defaults to
+            the reported times and rates.
 
         Notes
         -----
@@ -1149,9 +1168,11 @@ class LossInWeightFeeder:
             outlet.x_distrib = powder.x_distrib
             outlet.distrib = None
 
+        sample_time, sample_flow = transfer if transfer is not None else (
+            time, mass_flow)  # [s], [kg/s]
         _attach_outlet_profile(
-            outlet, time, mass_flow,
-            np.tile(outlet.mass_frac, (time.size, 1)))
+            outlet, sample_time, sample_flow,
+            np.tile(outlet.mass_frac, (sample_time.size, 1)))
 
         refill_powder = self._refill_record(float(refilled_mass[-1]))
 
