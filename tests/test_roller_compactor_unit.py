@@ -11,11 +11,14 @@ shipped database (tests/Flowsheet/data) stand in for the API and the
 excipient. Runs on SciPy, without Assimulo, in about a second.
 """
 
+import copy
 import re
+import shutil
 
 import numpy as np
 import pytest
 
+from PharmaPy.Blenders import _species_flow_profile
 from PharmaPy.Errors import (PharmaPyNonImplementedError,
                              PharmaPySpecificationError, PharmaPyTypeError,
                              PharmaPyValueError)
@@ -347,6 +350,72 @@ def test_hopper_charge_washes_out_exponentially_in_solid_volume(path):
     assert result.hopper_mass[-1].sum() < 0.95 * charge_mass
 
 
+def _washed_out(path, charge_mass, **tolerances):
+    """Displace a charge of 10 % A by B over 60 turnovers of the hopper.
+
+    Parameters
+    ----------
+    path : str
+        Property database.
+    charge_mass : float
+        Mass of the charge [kg].
+    **tolerances
+        ``rtol`` [-] and ``atol`` [kg] of the solve.
+
+    Returns
+    -------
+    compactor : RollerCompactor
+        The solved compactor, with a report at every turnover.
+    states : numpy.ndarray
+        States that the solve returned, shape (61, 7).
+    """
+    solid_flow = _solid_volume_flow()  # [m**3/s]
+    compactor = _compactor()
+    compactor.Phases = SolidPhase(path, mass=charge_mass,
+                                  mass_frac=_powder_fractions(0.10))
+    compactor.Inlet = _feed(path, mass_flow=solid_flow * SOLID_DENSITY_B,
+                            api_fraction=0.0)
+    turnover = charge_mass / _true_density(0.10) / solid_flow  # [s]
+    _, states = compactor.solve_unit(time_grid=turnover * np.arange(61),
+                                     **tolerances)
+
+    return compactor, states
+
+
+def test_species_that_washes_out_ends_at_zero(path):
+    """After 60 turnovers 1e-26 of A is left, far below the tolerance.
+
+    The solver ends within its tolerance of zero on either side. A negative
+    mass would leave a negative mass fraction in the outlet, which the next
+    unit refuses.
+    """
+    charge_mass = 0.010  # [kg]
+
+    compactor, states = _washed_out(path, charge_mass)
+
+    result = compactor.result
+    expected = 0.10 * charge_mass * np.exp(-np.arange(61.0))  # [kg]
+    np.testing.assert_allclose(result.hopper_mass[:, 0], expected, rtol=0.0,
+                               atol=SOLVE_RTOL * expected[0])
+    assert np.all(result.hopper_mass >= 0)
+    assert np.all(result.mass_frac >= 0)
+    np.testing.assert_array_equal(states[:, :5], result.hopper_mass)
+    np.testing.assert_array_equal(compactor.hopper_mass, states[-1, :5])
+    times, species_flow = _species_flow_profile(compactor.Outlet, 5)
+    np.testing.assert_array_equal(times, result.time)
+    np.testing.assert_allclose(species_flow[:, 1],
+                               result.mass_flow * result.mass_frac[:, 1],
+                               rtol=ALGEBRAIC_RTOL)
+
+
+def test_negative_mass_beyond_the_tolerance_is_refused(path):
+    # At a relative tolerance of 1e-3 the washout of 0.5 kg ends at
+    # -1.9e-10 kg of A, twice the absolute tolerance, with SciPy 1.11 and
+    # 1.17 (28 Dec 2026).
+    with pytest.raises(RuntimeError, match="negative hopper mass.*'rtol'"):
+        _washed_out(path, 0.5, rtol=1e-3)
+
+
 def test_stopped_rolls_fill_the_hopper_and_start_through_their_lag(path):
     compactor = _compactor(path, roll_speed_setpoint=0.0)
 
@@ -626,6 +695,124 @@ def test_hopper_that_dips_below_empty_between_two_reports_is_refused(path):
     assert expected > 1.1 * lost
     assert bridging.hopper_mass[0] == pytest.approx(expected,
                                                     rel=SOLVE_RTOL)
+
+
+def _published(compactor):
+    """Copy what a solve publishes.
+
+    Parameters
+    ----------
+    compactor : RollerCompactor
+        Solved compactor.
+
+    Returns
+    -------
+    tuple
+        The result and outlet objects, then copies of the hopper masses
+        [kg], roll pressure [Pa], roll speed [rev/s], elapsed time [s] and
+        profile of the hopper masses [kg].
+    """
+    return (compactor.result, compactor.Outlet,
+            compactor.hopper_mass.copy(), compactor.roll_pressure,
+            compactor.roll_speed, compactor.elapsed_time,
+            compactor.result.hopper_mass.copy())
+
+
+def _assert_unchanged(compactor, before):
+    """Check that a failed solve left the previous one in place.
+
+    Parameters
+    ----------
+    compactor : RollerCompactor
+        Compactor after the failed solve.
+    before : tuple
+        What ``_published`` returned before it.
+    """
+    after = _published(compactor)
+    assert after[0] is before[0] and after[1] is before[1]
+    np.testing.assert_array_equal(after[2], before[2])
+    assert after[3:6] == before[3:6]
+    np.testing.assert_array_equal(after[6], before[6])
+
+
+def test_inlet_changed_to_an_invalid_feed_is_refused_at_the_next_solve(path):
+    compactor = _compactor(path)
+    compactor.Phases = SolidPhase(path, mass=0.5,
+                                  mass_frac=_powder_fractions(0.30))
+    compactor.solve_unit(runtime=10.0)
+    before = _published(compactor)
+
+    # A negative feed would drain the charge through the inlet.
+    compactor.Inlet.updatePhase(mass_flow=-1e-3)
+    with pytest.raises(PharmaPyValueError, match='mass_flow'):
+        compactor.solve_unit(runtime=10.0)
+    _assert_unchanged(compactor, before)
+
+    # One entry would feed the whole flow of every species.
+    compactor.Inlet = _feed(path)
+    compactor.Inlet.mass_frac = np.array([1.0])
+    with pytest.raises(PharmaPyValueError, match='shape'):
+        compactor.solve_unit(runtime=10.0)
+    _assert_unchanged(compactor, before)
+
+    # The assignment itself refuses the same stream.
+    with pytest.raises(PharmaPyValueError, match='shape'):
+        compactor.Inlet = compactor.Inlet
+
+    compactor.Inlet = _feed(path)
+    compactor.solve_unit(runtime=10.0)
+    assert compactor.elapsed_time == 20.0
+
+
+def test_outlet_that_cannot_be_built_leaves_the_previous_solve(path,
+                                                               tmp_path):
+    """The property database disappears between two solves.
+
+    The outlet stream reads it again, after the integration has succeeded.
+    """
+    database = tmp_path / 'compounds.json'
+    shutil.copyfile(path, database)
+    compactor = _compactor(str(database))
+    reference = _compactor(path)
+    for unit in (compactor, reference):
+        unit.solve_unit(runtime=1.0)
+    before = _published(compactor)
+    outputs = copy.deepcopy(compactor.outputs)
+
+    database.unlink()
+    with pytest.raises(FileNotFoundError):
+        compactor.solve_unit(runtime=10.0)
+    _assert_unchanged(compactor, before)
+    for name, profile in outputs.items():
+        np.testing.assert_array_equal(compactor.outputs[name], profile)
+
+    # A retry continues from 1 s, not from the failed solve.
+    shutil.copyfile(path, database)
+    for unit in (compactor, reference):
+        unit.solve_unit(runtime=10.0)
+    assert compactor.elapsed_time == 11.0
+    np.testing.assert_array_equal(compactor.hopper_mass,
+                                  reference.hopper_mass)
+
+
+def test_solver_failure_leaves_the_previous_solve(path):
+    """Rolls that start 1e12 s into a run.
+
+    Consecutive times are 1.2e-4 s apart there, more than the first step
+    that the tolerance asks for, so the solver gives up.
+    """
+    compactor = _compactor(roll_speed_setpoint=0.0)
+    compactor.Phases = SolidPhase(
+        path, mass=0.1, mass_frac=_powder_fractions(FEED_API_FRACTION))
+    compactor.Inlet = _feed(path, mass_flow=0.0)
+    compactor.solve_unit(runtime=1e12)
+    before = _published(compactor)
+
+    compactor.roll_speed_setpoint = ROLL_SPEED
+    with pytest.raises(RuntimeError,
+                       match='roller compactor integration failed'):
+        compactor.solve_unit(runtime=10.0)
+    _assert_unchanged(compactor, before)
 
 
 def test_empty_hopper_needs_a_feed_of_at_least_the_throughput(path):

@@ -85,7 +85,8 @@ Compaction law
 --------------
 
 ``JohansonCompaction`` takes the geometry of the rolls and the parameters of
-the powder, all in SI units and the angles in radians. None has a default. The
+the powder, all in SI units and the angles in radians. Only
+``gap_compensation`` has a default, zero, which is the law without it. The
 blocks of this page run in order and share their names. They run on SciPy, so
 they do not need Assimulo.
 
@@ -220,6 +221,13 @@ envelope density ``ribbon_density`` [kg/m\ :sup:`3`]. ``Outlet`` is a
 ``SolidStream`` with the final flow and composition, and with the final solid
 fraction of the ribbon as its ``solid_fraction`` attribute.
 
+The inlet is checked when it is assigned and again at each solve: its flow must
+be finite and not negative, and its mass fractions must sum to one wherever
+powder flows. If a solve fails, the result, the outlet and the hopper content
+of the previous one stay in place for a retry. A species that washes out can
+end below zero by the tolerance of the solver; it is set to zero, and a larger
+deficit stops the solve.
+
 The throughput is linear in the roll speed, so the speed that passes the feed
 follows from the run above.
 
@@ -287,7 +295,9 @@ hopper would run empty is refused and leaves the compactor as it was, at
 Shahab et al. (2026, Table C.7) use the parameter set of Huang et al. (2024)
 without the gap compensation. With it the power law gives a solid fraction
 above 1 at the gap from about 67 bar at this roll gap, which no powder can
-reach, so the 90 bar of that figure is refused.
+reach, so the 90 bar of that figure is refused. The step above is therefore an
+approximation of Fig. 8, with the compensated set from 30 to 90 bar: the solid
+fraction rises from 0.664 to 0.834, where the figure shows about 0.67 to 0.85.
 
 .. testcode::
 
@@ -316,7 +326,10 @@ The outlet of a solved ``ContinuousBlender`` or ``LossInWeightFeeder`` carries
 the profiles of its mass flow and composition. A compactor that is given such
 an outlet reads them at its own times, on the time axis it shares with the
 unit upstream: linearly between the samples, and at the last sample
-afterwards.
+afterwards. A change of the feed between two reported times still reaches the
+hopper and the ribbon. The outlet of the compactor carries the reported times
+only, so use ``runtime``, or a ``time_grid`` that resolves the transient, when
+the ribbon feeds another unit.
 
 A blender that starts empty delivers nothing at first, and rolls that turn over
 an empty hopper would draw more than they are fed. Below, the rolls stand

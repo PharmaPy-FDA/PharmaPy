@@ -579,14 +579,15 @@ def test_traditional_model_leaves_its_range_at_the_two_densest_ribbons():
             if run.solid_fraction > 1 / 1.244] == ['C2', 'C6']
 
 
-def test_roll_pressure_step_of_pharmapy_2_is_reproduced():
+def test_compensated_set_approximates_the_pressure_step_of_pharmapy_2():
     """Fig. 8 of Shahab et al. (2026): 30 to 90 bar at a gap of 1.4 mm.
 
     That paper reports a ribbon solid fraction that rises from 0.67 to 0.85
     and a ribbon density that rises from 0.86 to 1.1 g/cm**3, with the
     traditional parameters. Those put a solid fraction above one at the
-    gap at 90 bar, so the end of the step is evaluated with the
-    compensated parameters.
+    gap at 90 bar, which the law refuses. Both ends of the step are
+    therefore evaluated with the compensated parameters: an approximation
+    of the figure, not a reproduction of its parameter set.
     """
     gap = 1.4e-3  # [m]
     # 10 % of a powder of 1460 kg/m**3 in one of 1280 kg/m**3 (Table 2 of
@@ -596,15 +597,17 @@ def test_roll_pressure_step_of_pharmapy_2_is_reproduced():
     solid_fraction_atol = 0.02  # [-]
     density_atol = 0.03e3  # [kg/m**3]
 
-    start = _law(**TRADITIONAL).ribbon_solid_fraction(
-        30.0 * PASCAL_PER_BAR, gap)  # [-]
-    end = _law(**COMPENSATED).ribbon_solid_fraction(
-        90.0 * PASCAL_PER_BAR, gap)  # [-]
+    start, end = _law(**COMPENSATED).ribbon_solid_fraction(
+        np.array([30.0, 90.0]) * PASCAL_PER_BAR, gap)  # [-]
 
     assert start == pytest.approx(0.67, abs=solid_fraction_atol)
     assert end == pytest.approx(0.85, abs=solid_fraction_atol)
     assert start * blend_density == pytest.approx(0.86e3, abs=density_atol)
     assert end * blend_density == pytest.approx(1.1e3, abs=density_atol)
+
+
+def test_parameter_set_of_pharmapy_2_is_refused_at_90_bar():
+    gap = 1.4e-3  # [m]
 
     with pytest.raises(PharmaPyValueError, match='above 1'):
         _law(**TRADITIONAL).ribbon_solid_fraction(90.0 * PASCAL_PER_BAR, gap)
