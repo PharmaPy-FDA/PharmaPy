@@ -80,6 +80,7 @@ include = ["PharmaPy*"]
 PharmaPy = [
     "data/minimum_modeling_objects.json",
     "data/records/*.json",
+    "data/ribbon_milling_huang_2024.csv",
 ]
 
 # ---------------------------------------------------------------------------

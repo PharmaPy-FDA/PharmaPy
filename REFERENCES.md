@@ -108,7 +108,11 @@ This file gathers literature cited by PharmaPy source, tests, and documentation.
   Computers and Chemical Engineering, 183, 108586.
   DOI: https://doi.org/10.1016/j.compchemeng.2024.108586. Eqs. 1 to 11,
   `JohansonCompaction`; Tables 2 to 4, compactor, measured ribbons and
-  parameter sets of the `RollerCompactor` examples and tests.
+  parameter sets of the `RollerCompactor` examples and tests; Eq. 12,
+  `BimodalWeibull`; Eqs. 13 and 14, `NetworkGranuleSize`; Table 5, the
+  milling runs in `PharmaPy/data/ribbon_milling_huang_2024.csv` behind
+  `LinearGranuleSize`; Fig. 8, errors of the linear regression and of the
+  network.
 - Johanson, J. R. (1965). A rolling theory for granular solids. Journal of
   Applied Mechanics, 32(4), 842-848. DOI: https://doi.org/10.1115/1.3627325.
   Rolling theory behind `JohansonCompaction`.
@@ -116,7 +120,9 @@ This file gathers literature cited by PharmaPy source, tests, and documentation.
   Dynamic process modeling and analysis of end-to-end continuous pharmaceutical
   manufacturing. Computers and Chemical Engineering, 209, 109593.
   DOI: https://doi.org/10.1016/j.compchemeng.2026.109593. Appendix C and Table
-  C.7, `RollerCompactor` examples and tests.
+  C.7, `RollerCompactor` examples and tests; Appendix D, `RibbonMill` and
+  `NetworkGranuleSize`; Table 3, mill settings of the `RibbonMill` examples
+  and tests.
 
 ## Numerical Linear Algebra
 

@@ -14,5 +14,6 @@ Examples
    loss_in_weight_feeder
    continuous_blender
    roller_compactor
+   ribbon_mill
    PFR_Batch_solved
    PharmaPy_guide

@@ -52,3 +52,11 @@ Roller Compactors
    :members:
    :undoc-members:
    :show-inheritance:
+
+Mills
+==============
+
+.. automodule:: PharmaPy.Mills
+   :members:
+   :undoc-members:
+   :show-inheritance:
