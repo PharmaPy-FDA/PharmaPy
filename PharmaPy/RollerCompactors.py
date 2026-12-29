@@ -7,19 +7,19 @@ of Johanson (1965). A hopper above the rolls takes the difference between
 the powder fed and the ribbon produced.
 """
 
-from typing import Optional, Sequence, Tuple, Union
+from typing import Callable, Optional, Sequence, Tuple, Union
 
 import numpy as np
-from scipy.integrate import quad, solve_ivp
-from scipy.optimize import OptimizeResult, brentq
+from scipy.integrate import BDF, DenseOutput, OdeSolution, quad
+from scipy.optimize import brentq
 
-from PharmaPy.Blenders import _present_fractions, _species_flow_profile
+from PharmaPy.Blenders import (_constant_species_flow, _present_fractions,
+                               _species_flow_profile)
 from PharmaPy.Errors import (PharmaPyNonImplementedError,
                              PharmaPySpecificationError, PharmaPyTypeError,
                              PharmaPyValueError)
-from PharmaPy.Feeders import (SOLVER_ATOL, SOLVER_METHOD,
-                              _attach_outlet_profile, _require_finite,
-                              _resolve_solve_times)
+from PharmaPy.Feeders import (SOLVER_ATOL, _attach_outlet_profile,
+                              _require_finite, _resolve_solve_times)
 from PharmaPy.Phases import SolidPhase
 from PharmaPy.Results import DynamicResult
 from PharmaPy.Streams import SolidStream
@@ -41,6 +41,17 @@ NIP_ANGLE_SAMPLES = 181
 # the hopper holds a twentieth of the ribbon drawn, for up to 65 % more
 # model evaluations than at 1e-8 (measured 15 Dec 2026).
 COMPACTOR_RTOL = 1e-10
+# [-], number of solver tolerances by which the ribbon drawn in one step may
+# differ from the integral of the ribbon flow over it before the step is
+# repeated. Design choice between two measured groups (28 Dec 2026): steps
+# that followed the feed stayed below 18, also behind a solved blender, and
+# steps that passed over a cancelling change of 0.01 % of the feed or more
+# were above 900. At COMPACTOR_RTOL the limit is 1e-8 of the ribbon drawn.
+FEED_CHECK_FACTOR = 100.0
+# [-], Gauss-Legendre nodes per interval between feed samples in that
+# integral. Three are exact for polynomials of degree five, the highest
+# order of the BDF interpolant.
+FEED_CHECK_NODES = 3
 
 
 def _require_values(name: str, values: Union[float, np.ndarray],
@@ -629,8 +640,9 @@ class RollerCompactor:
     solved unit carries, linear between their samples. The hopper content
     is the charge plus the powder fed less the ribbon drawn. The powder fed
     is known from the feed without integration error, so the solver
-    integrates only the ribbon drawn, and a disturbance of the feed between
-    two of its steps still reaches the hopper in full.
+    integrates only the ribbon drawn. A solver step that passes over
+    samples of the feed is checked against the ribbon flow at those
+    samples, and repeated up to the first of them if it missed a change.
 
     Assumptions: the compactor holds its roll gap at ``roll_gap``, as the
     gap control of the machine does by moving the feed screw, which is not
@@ -830,9 +842,8 @@ class RollerCompactor:
         PharmaPyTypeError
             If the inlet is not a ``SolidStream``.
         PharmaPyValueError
-            If its mass flow is not finite or is negative, its species
-            differ from those of the compactor, or its profiles are
-            malformed.
+            If its mass flow or composition is invalid, its species differ
+            from those of the compactor, or its profiles are malformed.
         PharmaPyNonImplementedError
             If the inlet carries a size distribution, or differs from the
             hopper charge in temperature or pressure.
@@ -848,11 +859,14 @@ class RollerCompactor:
                 "'Inlet' takes one SolidStream; got "
                 f'{type(inlet).__name__}.')
 
-        _require_finite('mass_flow of the inlet', inlet.mass_flow,
-                        strict=False)
         charge = None if self._Phases is None else self._Phases[0]
         self._check_powder(inlet, charge, 'inlet')
-        _species_flow_profile(inlet, len(inlet.name_species))
+        num_species = len(inlet.name_species)
+        if _species_flow_profile(inlet, num_species) is None:
+            _constant_species_flow(inlet, num_species)
+        else:
+            _require_finite('mass_flow of an inlet', inlet.mass_flow,
+                            strict=False)
 
         self._Inlet = inlet
         if self.hopper_mass is None:
@@ -964,20 +978,23 @@ class RollerCompactor:
         PharmaPySpecificationError
             If the profiles of the inlet start after the elapsed time.
         PharmaPyValueError
-            If the profiles of the inlet are malformed.
+            If the flow, the composition or the profiles of the inlet are
+            invalid. The inlet can be changed after it is assigned, so they
+            are checked again here.
 
         Notes
         -----
         A species that the inlet stores at the zero sentinel of
         ``PharmaPy.Phases`` is absent and feeds nothing, so that it needs
         no solid density: see ``PharmaPy.Blenders._present_fractions``,
-        which ``_species_flow_profile`` applies to every sample.
+        which both readers of ``PharmaPy.Blenders`` apply.
         """
         start_time = self.elapsed_time  # [s]
-        profile = _species_flow_profile(self._Inlet, len(self.name_species))
+        num_species = len(self.name_species)
+        profile = _species_flow_profile(self._Inlet, num_species)
         if profile is None:
-            feed = self._Inlet.mass_flow * _present_fractions(
-                np.asarray(self._Inlet.mass_frac, dtype=float))  # [kg/s]
+            feed = _constant_species_flow(self._Inlet,
+                                          num_species)  # [kg/s]
             return _FeedHistory(np.array([start_time]), feed[np.newaxis],
                                 start_time)
 
@@ -1125,18 +1142,149 @@ class RollerCompactor:
         return rate
 
     @staticmethod
-    def _emptying_time(solution: OptimizeResult, history: _FeedHistory,
+    def _skips_feed(step: DenseOutput, skipped: np.ndarray,
+                    ribbon_rate: Callable, rtol: float, atol: float
+                    ) -> bool:
+        """Tell whether a solver step missed what the feed did inside it.
+
+        Parameters
+        ----------
+        step : DenseOutput
+            Interpolant of the step, whose first ``num_species`` states are
+            the hopper masses less the mass fed [kg].
+        skipped : numpy.ndarray
+            Samples of the feed strictly inside the step [s], increasing.
+        ribbon_rate : callable
+            Species flows of the ribbon [kg/s] at given times and states,
+            see ``solve_unit``.
+        rtol : float
+            Relative tolerance of the solver [-].
+        atol : float
+            Absolute tolerance of the hopper masses [kg].
+
+        Returns
+        -------
+        bool
+            True if the ribbon drawn since the start of the step differs,
+            at a skipped sample or at the end, from the integral of the
+            ribbon flow by more than ``FEED_CHECK_FACTOR`` tolerances.
+
+        Notes
+        -----
+        The solver evaluates the model at the end of a step only. An excess
+        and a deficit of a species that cancel within the step leave its
+        mass fed unchanged there, so its error estimate does not see them.
+        """
+        nodes = np.concatenate(
+            [[step.t_min], skipped, [step.t_max]])  # [s]
+        half_spans = 0.5 * np.diff(nodes)[:, np.newaxis]  # [s]
+        points, weights = np.polynomial.legendre.leggauss(
+            FEED_CHECK_NODES)  # [-], on (-1, 1)
+        times = (nodes[:-1, np.newaxis]
+                 + half_spans * (points + 1.0)).ravel()  # [s]
+        rate = ribbon_rate(times, step(times).T).reshape(
+            skipped.size + 1, FEED_CHECK_NODES, -1)  # [kg/s]
+        drawn = np.cumsum(
+            half_spans * np.einsum('j,ijk->ik', weights, rate),
+            axis=0)  # [kg]
+        unfed = step(nodes).T[:, :-2]  # [kg]
+        tolerance = atol + rtol * np.abs(unfed).max(axis=0)  # [kg]
+
+        return bool(np.any(np.abs(unfed[1:] - unfed[0] + drawn)
+                           > FEED_CHECK_FACTOR * tolerance))
+
+    def _integrate(self, model: Callable, ribbon_rate: Callable,
+                   sample_times: np.ndarray, initial: np.ndarray,
+                   start_time: float, final_time: float, rtol: float,
+                   atol: float) -> Tuple[np.ndarray, np.ndarray,
+                                         OdeSolution]:
+        """Integrate the balances without missing a change of the feed.
+
+        Parameters
+        ----------
+        model : callable
+            Rates of the states at a time [s] and a state vector.
+        ribbon_rate : callable
+            Species flows of the ribbon [kg/s] at given times and states,
+            see ``solve_unit``.
+        sample_times : numpy.ndarray
+            Samples of the feed [s], increasing.
+        initial : numpy.ndarray
+            Hopper masses [kg], roll pressure [Pa] and roll speed [rev/s]
+            at the start, shape (num_species + 2,).
+        start_time, final_time : float
+            Limits of the solve [s].
+        rtol : float
+            Relative tolerance of the states [-].
+        atol : float
+            Absolute tolerance of the states, in the unit of each.
+
+        Returns
+        -------
+        times : numpy.ndarray
+            Start and steps of the solver [s], shape (num_steps + 1,).
+        states : numpy.ndarray
+            States at those times, shape (num_steps + 1, num_species + 2).
+        interpolant : OdeSolution
+            States as a function of time.
+
+        Raises
+        ------
+        RuntimeError
+            If the solver fails.
+
+        Notes
+        -----
+        A step may pass over samples of the feed, of which a solved blender
+        gives thousands. One that ``_skips_feed`` finds wrong is repeated
+        with the solver restarted to end at the first sample inside it.
+        """
+        times, states, steps = [start_time], [initial], []
+        solver = BDF(model, start_time, initial, final_time, rtol=rtol,
+                     atol=atol)
+        while solver.status == 'running':
+            message = solver.step()
+            if solver.status == 'failed':
+                raise RuntimeError(
+                    f'The roller compactor integration failed: {message}')
+
+            step = solver.dense_output()
+            skipped = sample_times[(sample_times > step.t_min)
+                                   & (sample_times < step.t_max)]
+            if skipped.size and self._skips_feed(step, skipped, ribbon_rate,
+                                                 rtol, atol):
+                solver = BDF(model, times[-1], states[-1], skipped[0],
+                             rtol=rtol, atol=atol)
+                continue
+
+            times.append(solver.t)
+            states.append(solver.y)
+            steps.append(step)
+            if solver.status == 'finished' and solver.t < final_time:
+                solver = BDF(model, solver.t, solver.y, final_time,
+                             rtol=rtol, atol=atol)
+
+        return np.array(times), np.array(states), OdeSolution(times, steps)
+
+    @staticmethod
+    def _emptying_time(interpolant: OdeSolution, checks: np.ndarray,
+                       history: _FeedHistory, ribbon_rate: Callable,
                        empty_mass: float) -> Optional[float]:
         """Find when the hopper runs empty during a solve, if it does.
 
         Parameters
         ----------
-        solution : OptimizeResult
-            Result of ``solve_ivp`` with its dense output, whose first
-            ``num_species`` states are the hopper masses less the mass fed
+        interpolant : OdeSolution
+            States of the solve as a function of time, whose first
+            ``num_species`` entries are the hopper masses less the mass fed
             since the start of the solve [kg].
+        checks : numpy.ndarray
+            Start, solver steps and reported times [s].
         history : _FeedHistory
             Feed of the solve.
+        ribbon_rate : callable
+            Species flows of the ribbon [kg/s] at given times and states,
+            see ``solve_unit``.
         empty_mass : float
             Hopper content at or below which the hopper counts as empty
             [kg].
@@ -1149,14 +1297,13 @@ class RollerCompactor:
 
         Notes
         -----
-        The content is checked at the steps of the solver, at the reported
-        times and at the samples of the feed inside the solve, and the
-        crossing is then located between two of them. A hopper that falls
-        below the level and recovers between two consecutive checks is not
-        seen.
+        The content is checked at ``checks``, at the samples of the feed
+        inside the solve, and at the minimum between two of these where the
+        feed overtakes the ribbon drawn. The feed is linear between them
+        and the solver resolves the ribbon flow, so the net rate is taken
+        to change sign at most once in between. The crossing is then
+        located before the first time below the level.
         """
-        interpolant = solution.sol
-
         def content(time: Union[float, np.ndarray]
                     ) -> Union[float, np.ndarray]:
             """Hopper content above the level that counts as run empty.
@@ -1177,11 +1324,34 @@ class RollerCompactor:
 
             return unfed + history(time)[1].sum(axis=-1) + empty_mass
 
+        def net_rate(time: Union[float, np.ndarray]) -> np.ndarray:
+            """Rate of change of the hopper content.
+
+            Parameters
+            ----------
+            time : float or numpy.ndarray
+                Times [s], a scalar or shape (num_times,).
+
+            Returns
+            -------
+            numpy.ndarray
+                Feed less ribbon [kg/s], shape (num_times,), with one entry
+                for a scalar.
+            """
+            times = np.atleast_1d(time)  # [s]
+
+            return (history(times)[0] - ribbon_rate(
+                times, interpolant(times).T)).sum(axis=-1)
+
         samples = history.sample_times  # [s]
-        start_time, final_time = interpolant.t_min, interpolant.t_max  # [s]
-        inside = samples[(samples > start_time) & (samples < final_time)]
-        checks = np.unique(np.concatenate(
-            [interpolant.ts, solution.t, inside]))  # [s]
+        inside = samples[(samples > interpolant.t_min)
+                         & (samples < interpolant.t_max)]  # [s]
+        checks = np.unique(np.concatenate([checks, inside]))  # [s]
+        rates = net_rate(checks)  # [kg/s]
+        turns = np.flatnonzero((rates[:-1] < 0) & (rates[1:] > 0))
+        minima = [brentq(lambda time: net_rate(time)[0], checks[turn],
+                         checks[turn + 1]) for turn in turns]  # [s]
+        checks = np.unique(np.concatenate([checks, minima]))  # [s]
         below = np.flatnonzero(content(checks) < 0)
         if below.size == 0:
             return None
@@ -1231,22 +1401,24 @@ class RollerCompactor:
             hopper is empty and the inlet carries no flow during the solve,
             so that there is nothing to compact.
         PharmaPyValueError
-            If the time arguments or tolerances are invalid, the profiles
-            of the inlet are malformed, the compaction law gives a solid
-            fraction above 1 at the gap at the roll pressure or at its
-            setpoint, or the hopper is empty at the start with a feed below
-            the throughput, or runs empty before the end time.
+            If the time arguments or tolerances are invalid, the flow, the
+            composition or the profiles of the inlet are invalid, the
+            compaction law gives a solid fraction above 1 at the gap at the
+            roll pressure or at its setpoint, or the hopper is empty at the
+            start with a feed below the throughput, or runs empty before
+            the end time.
         RuntimeError
-            If the solver fails.
+            If the solver fails, or a species ends below zero by more than
+            the tolerance of its mass.
 
         Notes
         -----
         The final hopper content, roll pressure, roll speed and time become
         the initial conditions of the next call, so that a setpoint
         reassigned between two solves is approached through its lag.
-        Invalid arguments, an empty hopper and a solver failure raise
-        before anything is published, so the compactor is left as it was. A
-        zero duration reports the current state without integrating.
+        An error is raised before anything is published, so the compactor
+        is left as it was. A zero duration reports the current state
+        without integrating.
 
         The compactor and the unit that feeds it share one time axis: an
         inlet with profiles is read at the times of the compactor, and
@@ -1255,10 +1427,10 @@ class RollerCompactor:
         The solver integrates the hopper masses less the mass fed since
         the start of the solve, which changes only with the ribbon drawn.
         Its relative tolerance therefore applies to the larger of the
-        hopper content and the ribbon drawn in the solve. While the hopper
-        is empty the ribbon takes the composition of the feed at that
-        time, and where nothing is fed either, that of the powder fed
-        during the solve.
+        hopper content and the ribbon drawn in the solve. A mass below zero
+        within that tolerance is set to zero. While the hopper is empty the
+        ribbon takes the composition of the feed at that time, and where
+        nothing is fed either, that of the powder fed during the solve.
         """
         if self._Inlet is None:
             raise PharmaPySpecificationError(
@@ -1345,15 +1517,43 @@ class RollerCompactor:
 
                 return rate
 
-            solution = solve_ivp(
-                unfed_model, (start_time, final_time), initial,
-                method=SOLVER_METHOD, t_eval=report_times,
-                dense_output=True, rtol=rtol, atol=atol)
-            if solution.status != 0:
-                raise RuntimeError(
-                    'The roller compactor integration failed: '
-                    + solution.message)
-            emptying_time = self._emptying_time(solution, history, atol)
+            def ribbon_rate(times: np.ndarray, unfed_states: np.ndarray
+                            ) -> np.ndarray:
+                """Evaluate the ribbon along a solution.
+
+                Parameters
+                ----------
+                times : numpy.ndarray
+                    Times [s], shape (num_times,).
+                unfed_states : numpy.ndarray
+                    States of ``unfed_model`` at those times, shape
+                    (num_times, num_species + 2).
+
+                Returns
+                -------
+                numpy.ndarray
+                    Mass flow of each species in the ribbon [kg/s], shape
+                    (num_times, num_species).
+                """
+                feed, fed_mass = history(times)  # [kg/s], [kg]
+                mass_flow, mass_frac, _ = self._ribbon(
+                    np.where(present, unfed_states[:, :-2] + fed_mass, 0.0),
+                    np.maximum(unfed_states[:, -2], 0.0),
+                    np.maximum(unfed_states[:, -1], 0.0),
+                    self._passed_fractions(feed, unfed_frac), atol)
+
+                return mass_flow[:, np.newaxis] * mass_frac
+
+            time, states, interpolant = self._integrate(
+                unfed_model, ribbon_rate, history.sample_times, initial,
+                start_time, final_time, rtol, atol)  # [s], [kg, Pa, rev/s]
+            checks = time  # [s]
+            if report_times is not None:
+                time = report_times.copy()  # [s]
+                states = interpolant(time).T
+                checks = np.concatenate([checks, time])  # [s]
+            emptying_time = self._emptying_time(
+                interpolant, checks, history, ribbon_rate, atol)
             if emptying_time is not None:
                 raise PharmaPyValueError(
                     f'The hopper runs empty at {emptying_time:g} s, before '
@@ -1361,9 +1561,18 @@ class RollerCompactor:
                     'draw more than the feed. Charge the hopper, raise the '
                     'feed, or lower the roll speed or the roll gap.')
 
-            time = solution.t  # [s]
-            states = solution.y.T.copy()
+            # The solver holds each mass to its tolerance on the powder fed
+            # less the ribbon drawn. A species that washes out can end that
+            # far below zero; a larger deficit is not rounding.
+            tolerance = atol + rtol * np.abs(states[:, :-2])  # [kg]
             states[:, :-2] += history(time)[1]
+            deficit = -states[:, :-2]  # [kg]
+            if np.any(deficit > tolerance):
+                raise RuntimeError(
+                    'The roller compactor integration produced a negative '
+                    f'hopper mass of {-deficit.max():g} kg, beyond its '
+                    "tolerance. Solve with a smaller 'rtol'.")
+            np.maximum(states[:, :-2], 0.0, out=states[:, :-2])
 
         empty_frac = self._passed_fractions(history(time)[0], unfed_frac)
         self.retrieve_results(time, states, empty_frac, atol)
@@ -1419,26 +1628,28 @@ class RollerCompactor:
                     'mass_flow': mass_flow, 'mass_frac': mass_frac,
                     'solid_fraction': solid_fraction,
                     'ribbon_density': solid_fraction * true_density}
+        inlet = self._Inlet
+        final_flow = float(mass_flow[-1])  # [kg/s]
+        outlet = SolidStream(
+            inlet.path_data, temp=inlet.temp, pres=inlet.pres,
+            mass_flow=final_flow, mass_frac=mass_frac[-1].copy(),
+            temp_ref=inlet.temp_ref)
+        if not hasattr(outlet, 'vol'):
+            # A stream built from its composition gains a volume flow with
+            # its mass flow.
+            outlet.updatePhase(mass_flow=final_flow)
+        outlet.solid_fraction = float(solid_fraction[-1])  # [-]
+        _attach_outlet_profile(outlet, time, mass_flow, mass_frac)
+        outlet.y_upstream['solid_fraction'] = solid_fraction.copy()
+
+        # Nothing above changes the compactor, so that a failure leaves the
+        # previous solve in place.
         self.result = DynamicResult(self.states_di, self.fstates_di,
                                     **profiles)
         self.outputs = profiles
-
+        self.Outlet = outlet
         self.hopper_mass = hopper[-1].copy()  # [kg]
         self.roll_pressure = float(pressure[-1])  # [Pa]
         self.roll_speed = float(speed[-1])  # [rev/s]
         self.elapsed_time = float(time[-1])  # [s]
         self._solved = True
-
-        inlet = self._Inlet
-        final_flow = float(mass_flow[-1])  # [kg/s]
-        self.Outlet = SolidStream(
-            inlet.path_data, temp=inlet.temp, pres=inlet.pres,
-            mass_flow=final_flow, mass_frac=mass_frac[-1].copy(),
-            temp_ref=inlet.temp_ref)
-        if not hasattr(self.Outlet, 'vol'):
-            # A stream built from its composition gains a volume flow with
-            # its mass flow.
-            self.Outlet.updatePhase(mass_flow=final_flow)
-        self.Outlet.solid_fraction = float(solid_fraction[-1])  # [-]
-        _attach_outlet_profile(self.Outlet, time, mass_flow, mass_frac)
-        self.Outlet.y_upstream['solid_fraction'] = solid_fraction.copy()

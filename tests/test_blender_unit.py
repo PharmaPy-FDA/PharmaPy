@@ -11,7 +11,7 @@ import numpy as np
 import pytest
 from scipy.linalg import expm
 
-from PharmaPy.Blenders import AxialRate, ContinuousBlender
+from PharmaPy.Blenders import SOLVER_ATOL, AxialRate, ContinuousBlender
 from PharmaPy.Errors import (PharmaPyNonImplementedError,
                              PharmaPySpecificationError, PharmaPyTypeError,
                              PharmaPyValueError)
@@ -707,13 +707,45 @@ def test_initial_holdup_must_be_a_known_choice(holdup):
                           initial_holdup=holdup)
 
 
+@pytest.mark.parametrize('failure', ['negative_flow', 'integration'])
+def test_failed_continuation_preserves_the_last_solve(path, failure):
+    """Force BDF below the time spacing after a step in the feed."""
+    flow = 0.001  # [kg/s], 1 g/s with a one-second residence time
+    blender = ContinuousBlender(
+        1, AxialRate(0.0, 1.0), AxialRate(0.0), blender_speed=0.0,
+        initial_holdup='steady_state')
+    stream = _streams(path, api_flow=flow)[0]
+    blender.Inlets = stream
+    # At this origin, a double's spacing exceeds the initial step BDF
+    # needs to resolve a doubling of the feed at default tolerances.
+    origin = 1e12 if failure == 'integration' else 1.0  # [s]
+    blender.solve_unit(runtime=origin)
+    result, outlet, outputs = blender.result, blender.Outlet, blender.outputs
+    held = blender.compartment_mass.copy()  # [kg]
+    if failure == 'integration':
+        stream.updatePhase(mass_flow=2 * flow)
+        with pytest.raises(RuntimeError, match='blender integration failed'):
+            blender.solve_unit(runtime=2.0)
+    else:
+        stream.updatePhase(mass_flow=-flow)
+        with pytest.raises(PharmaPyValueError, match='mass_flow of an inlet'):
+            blender.solve_unit(runtime=1.0)
+    assert blender.elapsed_time == origin
+    assert blender.result is result and blender.outputs is outputs
+    assert blender.Outlet is outlet
+    np.testing.assert_array_equal(blender.compartment_mass, held)
+
+
 def test_stopped_feeds_empty_the_blender(path):
+    """Check the exponential washout and the downstream zero-flow rows."""
     blender = _blender(path)
     blender.solve_unit(runtime=SETTLED)
     held = blender.compartment_mass.copy()  # [kg]
 
     blender.Inlets = _streams(path, api_flow=0.0, excipient_flow=0.0)
-    time, states = blender.solve_unit(time_grid=[SETTLED, SETTLED + 15.0])
+    washout = 300.0  # [s], over 32 decay times of the slowest mode
+    time, states = blender.solve_unit(
+        time_grid=[SETTLED, SETTLED + 15.0, SETTLED + washout])
 
     # Without feed dm/dt = matrix @ m, so m = expm(matrix * time) @ m_0.
     for species, forward, backward in (
@@ -721,10 +753,40 @@ def test_stopped_feeds_empty_the_blender(path):
             (1, EXCIPIENT_FORWARD, EXCIPIENT_BACKWARD)):
         matrix = _chain_matrix(forward, backward, NUM_COMPARTMENTS)
         expected = expm(matrix * 15.0) @ held[:, species]  # [kg]
-        np.testing.assert_allclose(states[-1, :, species], expected,
+        np.testing.assert_allclose(states[1, :, species], expected,
                                    rtol=0.0, atol=SOLVE_RTOL * held.max())
     # The faster API has left; what still flows out is leaner in it.
-    assert 0 < blender.result.mass_frac[-1, 0] < 0.01
+    assert 0 < blender.result.mass_frac[1, 0] < 0.01
+    assert np.all(states >= 0)
+    assert np.all(blender.result.mass_flow >= 0)
+    assert np.all(blender.compartment_mass >= 0)
+    assert np.all(np.isfinite(blender.result.mass_frac))
+    np.testing.assert_allclose(blender.result.mass_frac.sum(axis=1), 1.0,
+                               rtol=ALGEBRAIC_RTOL)
+    assert blender.Outlet.mass_flow == 0
+    np.testing.assert_array_equal(states[-1], 0.0)
+    np.testing.assert_allclose(blender.result.mass_frac[-1],
+                               held.sum(axis=0) / held.sum(),
+                               rtol=ALGEBRAIC_RTOL)
+    second = _blender(path)
+    second.solve_unit(runtime=SETTLED)
+    second.Inlets = blender.Outlet
+    second.solve_unit(runtime=washout)
+    assert np.all(np.isfinite(second.result.mass_frac))
+    assert second.result.holdup[-1].sum() < second.result.holdup[0].sum()
+
+
+def test_large_negative_inventory_is_not_clipped(path):
+    """A full second of missing feed exceeds the solver's mass resolution."""
+    blender = _blender(path, num_compartments=1)
+    forward, backward = blender._rates()  # [1/s]
+    breaks = np.array([0.0, 1.0])  # [s], one second of washout
+    feeds = np.zeros((2, len(forward)))  # [kg/s]
+    initial = np.zeros_like(forward)  # [kg], deliberately invalid inventory
+    initial[0] = -API_FLOW * breaks[-1]
+    with pytest.raises(RuntimeError, match='negative compartment mass'):
+        blender._integrate(breaks, feeds, initial, None, forward, backward,
+                           SOLVE_RTOL, SOLVER_ATOL)
 
 
 def test_species_feeds_add_up_over_the_inlets(path):

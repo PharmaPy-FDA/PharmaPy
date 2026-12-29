@@ -19,6 +19,7 @@ import numpy as np
 import pytest
 from scipy.integrate import trapezoid
 
+from PharmaPy.Blenders import _species_flow_profile
 from PharmaPy.Errors import PharmaPySpecificationError, PharmaPyValueError
 from PharmaPy.Phases import SolidPhase
 from PharmaPy.Streams import SolidStream
@@ -351,6 +352,126 @@ def test_composition_bump_between_two_reports_reaches_the_ribbon(path):
     gained = result.hopper_mass[:, 0] / charge_api - 1.0  # [-]
     assert 0.45 < gained[6] < 0.60
     assert 0.0 < gained[8] < 0.01
+
+
+@pytest.mark.parametrize('api_change', [
+    # An excess and the same deficit: the mass fed is that of a steady feed.
+    pytest.param([0.0, 0.1, 0.0, -0.1, 0.0], id='excess-then-deficit'),
+    # The mean of the excess in the hopper cancels over the 20 s as well.
+    pytest.param([0.0, 0.05, -0.1, 0.05, 0.0], id='excess-around-deficit'),
+])
+def test_composition_change_without_net_excess_reaches_the_ribbon(
+        path, api_change):
+    """The feed gains and loses the same API within 20 s of a long run.
+
+    The solid volume balance is that of the composition bump above. The
+    feed is back where it was at 1020 s and has brought no extra API, but
+    the rolls have drawn a ribbon of another composition in between. A
+    solver step across the 20 s shows none of it at its end.
+    """
+    solid_flow = _solid_volume_flow()  # [m**3/s]
+    sample_times = np.array(
+        [0.0, 1000.0, 1005.0, 1010.0, 1015.0, 1020.0, 1500.0])  # [s]
+    api_volume_fraction = 0.10 + np.array([0.0] + api_change + [0.0])  # [-]
+    api_flow = SOLID_DENSITY_A * api_volume_fraction * solid_flow  # [kg/s]
+    excipient_flow = (SOLID_DENSITY_B * (1.0 - api_volume_fraction)
+                      * solid_flow)  # [kg/s]
+    mass_flow = api_flow + excipient_flow  # [kg/s]
+    solid_volume = 1.0e-4  # [m**3]
+    charge_api = SOLID_DENSITY_A * 0.10 * solid_volume  # [kg]
+    charge_mass = charge_api + SOLID_DENSITY_B * 0.90 * solid_volume  # [kg]
+    compactor = _compactor()
+    compactor.Phases = SolidPhase(
+        path, mass=charge_mass,
+        mass_frac=_powder_fractions(charge_api / charge_mass))
+    compactor.Inlet = _sampled_stream(path, sample_times, mass_flow,
+                                      api_flow / mass_flow)
+
+    compactor.solve_unit(time_grid=sample_times)
+
+    api_volume = _relaxed_volume(
+        sample_times, sample_times, api_volume_fraction * solid_flow,
+        solid_flow / solid_volume, 0.10 * solid_volume)  # [m**3]
+    api_mass = SOLID_DENSITY_A * api_volume  # [kg]
+    excipient_mass = SOLID_DENSITY_B * (solid_volume - api_volume)  # [kg]
+    result = compactor.result
+    np.testing.assert_allclose(result.hopper_mass[:, 0], api_mass,
+                               rtol=SOLVE_RTOL)
+    np.testing.assert_allclose(result.hopper_mass[:, 1], excipient_mass,
+                               rtol=SOLVE_RTOL)
+    np.testing.assert_allclose(result.mass_frac[:, 0],
+                               api_mass / (api_mass + excipient_mass),
+                               rtol=SOLVE_RTOL)
+    # What the change leaves in the hopper is far above the tolerance.
+    assert abs(api_mass[5] / charge_api - 1.0) > 100 * SOLVE_RTOL
+
+
+@pytest.mark.parametrize('time_grid', [
+    [0.0, 1500.0], [0.0, 1037.5, 1500.0]])
+def test_hopper_that_is_empty_only_between_two_samples_is_refused(
+        path, time_grid):
+    """The pause of the next test, short of powder for 4 s only.
+
+    The feed is one species, 1 % above the ribbon draw until 1000 s, so
+    the hopper gains 10 s of draw by then and loses 2.475 s on the ramp
+    down and 30 s in the pause: a charge of 22.975 s leaves 0.5 s of draw
+    at 1035 s, and as much at 1040 s. The feed returns at 0.4 of the draw
+    per second, so in between the content over the draw is
+    ``0.5 - s + 0.2 * s**2``: zero at ``s = 2.5 - sqrt(3.75)`` s and
+    -0.75 s at 1037.5 s. The hopper gains mass at both ends of the run.
+    """
+    ribbon_flow = _solid_volume_flow() * SOLID_DENSITY_A  # [kg/s]
+    sample_times = np.array(
+        [0.0, 1000.0, 1005.0, 1035.0, 1040.0, 1500.0])  # [s]
+    mass_flow = ribbon_flow * np.array(
+        [1.01, 1.01, 0.0, 0.0, 2.0, 2.0])  # [kg/s]
+    compactor = _compactor()
+    compactor.Phases = SolidPhase(path, mass=22.975 * ribbon_flow,
+                                  mass_frac=_powder_fractions(1.0))
+    compactor.Inlet = _sampled_stream(path, sample_times, mass_flow,
+                                      np.ones(6))
+    held = compactor.hopper_mass.copy()  # [kg]
+
+    with pytest.raises(PharmaPyValueError, match='runs empty') as error:
+        compactor.solve_unit(time_grid=time_grid)
+
+    reported = float(re.search(r'runs empty at ([0-9.e+-]+) s',
+                               str(error.value)).group(1))  # [s]
+    # The message carries six significant figures.
+    assert reported == pytest.approx(1035.0 + 2.5 - np.sqrt(3.75), abs=0.006)
+    assert compactor.elapsed_time == 0.0
+    np.testing.assert_array_equal(compactor.hopper_mass, held)
+    assert not hasattr(compactor, 'result')
+    assert not hasattr(compactor, 'Outlet')
+
+
+def test_species_drained_after_a_long_run_ends_at_zero(path):
+    """Ten hours on 90 % A, then two hours on B alone.
+
+    The solver holds the mass of A to its tolerance on the 52 kg of A that
+    the rolls have drawn, not on the 45 g in the hopper, so A ends below
+    zero by more than the absolute tolerance. That is still rounding.
+    """
+    switch = 36000.0  # [s]
+    api_fraction = np.array([0.9, 0.9, 0.0, 0.0])  # [-]
+    sample_times = switch + np.array([-switch, 0.0, 1.0, 7200.0])  # [s]
+    mass_flow = _solid_volume_flow() * _true_density(api_fraction)  # [kg/s]
+    compactor = _compactor()
+    compactor.Phases = SolidPhase(path, mass=0.05,
+                                  mass_frac=_powder_fractions(0.9))
+    compactor.Inlet = _sampled_stream(path, sample_times, mass_flow,
+                                      api_fraction)
+
+    _, states = compactor.solve_unit(
+        time_grid=np.linspace(switch, switch + 7200.0, 400))
+
+    hopper = compactor.result.hopper_mass  # [kg]
+    assert hopper[0, 0] == pytest.approx(0.045, rel=SOLVE_RTOL)
+    # The hopper turns over in 31 s, so A is gone well before the end.
+    assert np.all(hopper >= 0)
+    np.testing.assert_allclose(hopper[200:, 0], 0.0, rtol=0.0, atol=1e-8)
+    np.testing.assert_array_equal(states[:, :5], hopper)
+    _species_flow_profile(compactor.Outlet, 5)
 
 
 def test_feed_pause_that_empties_the_hopper_between_two_steps_is_refused(
