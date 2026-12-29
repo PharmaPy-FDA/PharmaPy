@@ -94,6 +94,30 @@ This file gathers literature cited by PharmaPy source, tests, and documentation.
   DOI: https://doi.org/10.1007/s12247-017-9297-6. Eq. A18 and Table 3,
   `ContinuousBlender` balances and rate parameters.
 
+## Dry Granulation
+
+- Hsu, S.-H.; Reklaitis, G. V.; Venkatasubramanian, V. (2010). Modeling and
+  control of roller compaction for pharmaceutical manufacturing. Part I:
+  Process dynamics and control framework. Journal of Pharmaceutical
+  Innovation, 5, 14-23. DOI: https://doi.org/10.1007/s12247-010-9076-0. Eqs.
+  12 and 13, roll pressure and roll speed lags of `RollerCompactor`; Eq. 5,
+  distance between the rolls in the force factor of `JohansonCompaction`.
+- Huang, Y.-S.; Lagare, R. B.; Bailey, P.; Sixon, D.; Gonzalez, M.; Nagy, Z. K.;
+  Reklaitis, G. V. (2024). Hybrid model development and nonlinear model
+  predictive control implementation for continuous dry granulation process.
+  Computers and Chemical Engineering, 183, 108586.
+  DOI: https://doi.org/10.1016/j.compchemeng.2024.108586. Eqs. 1 to 11,
+  `JohansonCompaction`; Tables 2 to 4, compactor, measured ribbons and
+  parameter sets of the `RollerCompactor` examples and tests.
+- Johanson, J. R. (1965). A rolling theory for granular solids. Journal of
+  Applied Mechanics, 32(4), 842-848. DOI: https://doi.org/10.1115/1.3627325.
+  Rolling theory behind `JohansonCompaction`.
+- Shahab, M.; Matsunami, K.; Nagy, Z. K.; Reklaitis, G. V. (2026). PharmaPy 2.0:
+  Dynamic process modeling and analysis of end-to-end continuous pharmaceutical
+  manufacturing. Computers and Chemical Engineering, 209, 109593.
+  DOI: https://doi.org/10.1016/j.compchemeng.2026.109593. Appendix C and Table
+  C.7, `RollerCompactor` examples and tests.
+
 ## Numerical Linear Algebra
 
 - Golub, G. H.; Van Loan, C. F. (2013). Matrix Computations, 4th ed. Johns
