@@ -9,6 +9,7 @@ granule size distributions of Huang et al. (2024, Comput. Chem. Eng.
 """
 
 import math
+import warnings
 from collections import namedtuple
 
 import numpy as np
@@ -238,6 +239,35 @@ def test_distribution_starts_empty_and_ends_full(run):
     # of its volume below ten size parameters.
     assert distribution.cumulative(far) == pytest.approx(
         1.0, abs=ALGEBRAIC_RTOL)
+
+
+def test_density_stays_finite_far_above_a_narrow_fines_mode():
+    """A fines mode at 10 um with a shape of 200, a hundred sizes below.
+
+    The fines ratio of 100 to the power 199 is 1e398, beyond the largest
+    double, times an exponential of zero. Only the coarse mode is left.
+    """
+    coarse_size = 1.0e-3  # [m]
+    narrow = BimodalWeibull([0.5, 0.2], 1.0e-5, coarse_size, 200.0, 2.0)
+
+    with warnings.catch_warnings():
+        warnings.simplefilter('error')
+        density = narrow.density([1.0e-5, coarse_size])  # [1/m]
+        below = narrow.cumulative(coarse_size)  # [-]
+
+    # A mode at its size parameter has the density shape / size / e; the
+    # coarse one is at a hundredth of its size in the first column.
+    coarse_start = 2.0 / coarse_size * 0.01 * math.exp(-1.0e-4)  # [1/m]
+    fines_peak = 200.0 / 1.0e-5 * math.exp(-1)  # [1/m]
+    coarse_peak = 2.0 / coarse_size * math.exp(-1)  # [1/m]
+    np.testing.assert_allclose(
+        density, [[0.5 * fines_peak + 0.5 * coarse_start, 0.5 * coarse_peak],
+                  [0.2 * fines_peak + 0.8 * coarse_start, 0.8 * coarse_peak]],
+        rtol=ALGEBRAIC_RTOL)
+    # All of the fines and 1 - 1 / e of the coarse mode.
+    np.testing.assert_allclose(
+        below, [1 - 0.5 * math.exp(-1), 1 - 0.8 * math.exp(-1)],
+        rtol=ALGEBRAIC_RTOL)
 
 
 def test_results_have_one_row_per_distribution_and_one_column_per_point():

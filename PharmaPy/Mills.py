@@ -17,12 +17,14 @@ from typing import Optional, Sequence, Tuple, Union
 
 import numpy as np
 
-from PharmaPy.Blenders import _present_fractions, _species_flow_profile
+from PharmaPy.Blenders import (_constant_species_flow, _present_fractions,
+                               _species_flow_profile)
 from PharmaPy.Errors import (PharmaPyNonImplementedError,
                              PharmaPySpecificationError, PharmaPyTypeError,
                              PharmaPyValueError)
 from PharmaPy.Feeders import (_attach_outlet_profile, _require_finite,
                               _resolve_solve_times)
+from PharmaPy.Phases import eps as ZERO_SENTINEL
 from PharmaPy.Results import DynamicResult
 from PharmaPy.RollerCompactors import _require_values
 from PharmaPy.Streams import SolidStream
@@ -271,10 +273,14 @@ class BimodalWeibull:
             = (self._along(values, num_axes) for values in (
                 self.fines_fraction, self.fines_size, self.coarse_size,
                 self.fines_shape, self.coarse_shape))
-        # expm1 keeps the digits of the small fractions below the modes.
-        fines_below = -np.expm1(-(sizes / fines_size) ** fines_shape)  # [-]
-        coarse_below = -np.expm1(
-            -(sizes / coarse_size) ** coarse_shape)  # [-]
+        # Far above a mode the power overflows to infinity, for which expm1
+        # gives the exact limit. expm1 keeps the digits of the small
+        # fractions below the modes.
+        with np.errstate(over='ignore'):
+            fines_below = -np.expm1(
+                -(sizes / fines_size) ** fines_shape)  # [-]
+            coarse_below = -np.expm1(
+                -(sizes / coarse_size) ** coarse_shape)  # [-]
 
         return (fines_fraction * fines_below
                 + (1 - fines_fraction) * coarse_below)
@@ -304,6 +310,40 @@ class BimodalWeibull:
         aligned = np.broadcast_to(sizes, self.shape + sizes.shape)  # [m]
 
         return self._volume_below(aligned)[()]
+
+    @staticmethod
+    def _mode_density(sizes: np.ndarray, mode_size: np.ndarray,
+                      mode_shape: np.ndarray) -> np.ndarray:
+        """Evaluate the density of one Weibull mode.
+
+        Parameters
+        ----------
+        sizes : numpy.ndarray
+            Granule sizes [m], not negative.
+        mode_size : numpy.ndarray
+            Size parameter of the mode [m], broadcast against ``sizes``.
+        mode_shape : numpy.ndarray
+            Shape parameter of the mode [-], broadcast against ``sizes``.
+
+        Returns
+        -------
+        numpy.ndarray
+            Volume fraction of the mode per unit of size [1/m].
+
+        Notes
+        -----
+        Far above the mode the power overflows while the exponential
+        vanishes. The density there is its limit, zero. Where the
+        exponential is not zero its argument is below about 745, so the
+        power is finite.
+        """
+        ratio = sizes / mode_size  # [-]
+        with np.errstate(over='ignore', invalid='ignore'):
+            decay = np.exp(-ratio ** mode_shape)  # [-]
+            density = (mode_shape / mode_size * ratio ** (mode_shape - 1)
+                       * decay)  # [1/m]
+
+        return np.where(decay > 0, density, 0.0)
 
     def density(self, size: Union[float, np.ndarray]
                 ) -> Union[float, np.ndarray]:
@@ -337,14 +377,10 @@ class BimodalWeibull:
             = (self._along(values, sizes.ndim) for values in (
                 self.fines_fraction, self.fines_size, self.coarse_size,
                 self.fines_shape, self.coarse_shape))
-        fines_ratio = sizes / fines_size  # [-]
-        coarse_ratio = sizes / coarse_size  # [-]
-        fines_density = (
-            fines_shape / fines_size * fines_ratio ** (fines_shape - 1)
-            * np.exp(-fines_ratio ** fines_shape))  # [1/m]
-        coarse_density = (
-            coarse_shape / coarse_size * coarse_ratio ** (coarse_shape - 1)
-            * np.exp(-coarse_ratio ** coarse_shape))  # [1/m]
+        fines_density = self._mode_density(sizes, fines_size,
+                                           fines_shape)  # [1/m]
+        coarse_density = self._mode_density(sizes, coarse_size,
+                                            coarse_shape)  # [1/m]
 
         return (fines_fraction * fines_density
                 + (1 - fines_fraction) * coarse_density)[()]
@@ -554,12 +590,36 @@ class _GranuleSizeModel:
     Raises
     ------
     PharmaPyValueError
-        If the ranges do not have that shape, are not finite, are negative
-        or have a smallest value above the largest.
+        If the ranges do not have that shape, are not finite, are negative,
+        have a smallest value above the largest or reach a ribbon solid
+        fraction above 1.
     """
 
     def __init__(self, input_ranges: np.ndarray) -> None:
         """Check and store the ranges; see the class docstring."""
+        # [m], [m], [rev/s], [m], [-]
+        self.input_ranges = self._checked_ranges(input_ranges)
+
+    @staticmethod
+    def _checked_ranges(input_ranges: np.ndarray) -> np.ndarray:
+        """Return the ranges of the inputs after checking them.
+
+        Parameters
+        ----------
+        input_ranges : numpy.ndarray
+            Smallest and largest value of each input, shape (2, 5), in the
+            units of ``INPUT_UNITS``.
+
+        Returns
+        -------
+        numpy.ndarray
+            A float copy of the ranges, in the same units.
+
+        Raises
+        ------
+        PharmaPyValueError
+            If the ranges are invalid; see the class docstring.
+        """
         ranges = _require_values('input_ranges', input_ranges)
         if ranges.shape != (2, NUM_INPUTS):
             raise PharmaPyValueError(
@@ -574,8 +634,13 @@ class _GranuleSizeModel:
                 f"for '{INPUT_NAMES[column]}': {ranges[0, column]:g} "
                 f'against {ranges[1, column]:g}.')
 
-        # [m], [m], [rev/s], [m], [-]
-        self.input_ranges = ranges.copy()
+        densest = ranges[1, INPUT_NAMES.index('ribbon_solid_fraction')]  # [-]
+        if densest > 1:
+            raise PharmaPyValueError(
+                "The 'ribbon_solid_fraction' of the milling runs must be at "
+                f'most 1 [-]; the largest is {densest:g}.')
+
+        return ranges.copy()
 
     def _parameters(self, inputs: np.ndarray) -> np.ndarray:
         """Evaluate the Weibull parameters at points inside the ranges.
@@ -756,9 +821,12 @@ class LinearGranuleSize(_GranuleSizeModel):
         ------
         PharmaPyValueError
             If an array does not have its shape or is not finite, if the
-            two hold different numbers of runs, if an input has the same
-            value in all runs, or if the runs do not vary the inputs
-            independently of each other, which takes at least six runs.
+            two hold different numbers of runs or none, if an input is
+            negative or a ribbon solid fraction is above 1, if the
+            parameters of a run are outside the ranges of
+            ``BimodalWeibull``, if an input has the same value in all runs,
+            or if the runs do not vary the inputs independently of each
+            other, which takes at least six runs.
 
         Notes
         -----
@@ -776,8 +844,23 @@ class LinearGranuleSize(_GranuleSizeModel):
                 f"'inputs' holds {len(runs)} runs and 'parameters' "
                 f'{len(fitted)}.')
 
-        low = runs.min(axis=0)  # [m], [m], [rev/s], [m], [-]
-        high = runs.max(axis=0)  # [m], [m], [rev/s], [m], [-]
+        if len(runs) == 0:
+            raise PharmaPyValueError(
+                "'inputs' and 'parameters' hold no milling runs.")
+
+        # A regression through an impossible run can still look plausible,
+        # so the runs are checked before it.
+        # [m], [m], [rev/s], [m], [-]
+        ranges = cls._checked_ranges(
+            np.array([runs.min(axis=0), runs.max(axis=0)]))
+        low, high = ranges
+        try:
+            BimodalWeibull(*fitted.T)
+        except PharmaPyValueError as error:
+            raise PharmaPyValueError(
+                "'parameters' holds a run, counted from 0, whose Weibull "
+                f'parameters are outside their ranges: {error}') from error
+
         span = high - low  # [m], [m], [rev/s], [m], [-]
         if np.any(span == 0):
             column, = _first_index(span == 0)
@@ -797,7 +880,7 @@ class LinearGranuleSize(_GranuleSizeModel):
         coefficients = solution[1:].T / span
         intercepts = solution[0] - coefficients @ low
 
-        return cls(coefficients, intercepts, np.array([low, high]))
+        return cls(coefficients, intercepts, ranges)
 
     def _parameters(self, inputs: np.ndarray) -> np.ndarray:
         """Evaluate the regression; see the base class.
@@ -1215,14 +1298,15 @@ class RibbonMill:
         PharmaPyTypeError
             If the inlet is not a ``SolidStream``.
         PharmaPyValueError
-            If its mass flow is not finite or is negative, its species
-            differ from those of an earlier inlet, or its profiles or its
-            solid fraction are malformed.
+            If its mass flow or composition is invalid, its species differ
+            from those of an earlier inlet, or its profiles or its solid
+            fraction are malformed.
         PharmaPySpecificationError
             If the size model needs the solid fraction of the ribbon and
             the inlet does not state it.
         PharmaPyNonImplementedError
-            If the inlet carries a size distribution.
+            If the inlet carries a size distribution: that of a solid
+            phase, or that of the granules that leave a mill.
         """
         if not isinstance(inlet, SolidStream):
             raise PharmaPyTypeError(
@@ -1237,13 +1321,19 @@ class RibbonMill:
                 'The inlet must keep the species of the ribbon mill, '
                 f'{self.name_species}; got {species}.')
 
-        if hasattr(inlet, 'distrib'):
+        # The outlet of a mill states no final distribution when its flow has
+        # stopped, but its profiles still describe granules.
+        profiles = getattr(inlet, 'y_inlet', None) or {}
+        if (hasattr(inlet, 'distrib')
+                or getattr(inlet, 'size_distribution', None) is not None
+                or any(name in profiles for name in PARAMETER_NAMES)):
             raise PharmaPyNonImplementedError(
                 'RibbonMill takes a ribbon, which has no particle size '
-                'distribution: give an inlet without one.')
+                'distribution: give an inlet without one. The granules of '
+                'a mill cannot be milled again.')
 
-        _species_flow_profile(inlet, len(species))
-        if self._solid_fraction_profile(inlet) is None and self._uses_ribbon:
+        _, _, _, solid_fraction = self._samples(inlet, len(species))
+        if solid_fraction is None and self._uses_ribbon:
             raise PharmaPySpecificationError(
                 f'A {type(self.size_model).__name__} needs the solid '
                 "fraction of the ribbon [-]: set 'solid_fraction' on the "
@@ -1281,6 +1371,121 @@ class RibbonMill:
         self.name_states = []
         self.dim_states = []
 
+    def _samples(self, inlet: SolidStream, num_species: int
+                 ) -> Tuple[np.ndarray, np.ndarray, np.ndarray,
+                            Optional[np.ndarray]]:
+        """Read and check the ribbon at the samples of an inlet.
+
+        Parameters
+        ----------
+        inlet : SolidStream
+            Ribbon stream.
+        num_species : int
+            Number of species of the stream [-].
+
+        Returns
+        -------
+        times : numpy.ndarray
+            Sample times [s], shape (num_samples,); the elapsed time of the
+            mill alone for an inlet without profiles.
+        species_flow : numpy.ndarray
+            Mass flow of each species [kg/s], shape
+            (num_samples, num_species).
+        mass_frac : numpy.ndarray
+            Mass fractions that the inlet states [-], shape
+            (num_samples, num_species), with the absent species at zero. A
+            sample without flow may state none, for example all zeros.
+        solid_fraction : numpy.ndarray or None
+            Solid fraction of the ribbon [-], shape (num_samples,), or None
+            if the inlet does not state it.
+
+        Raises
+        ------
+        PharmaPyValueError
+            If the flow, the composition, the profiles or the solid
+            fraction of the inlet are invalid.
+
+        Notes
+        -----
+        A stream can be changed after it is assigned, so this runs at the
+        assignment and again at each solve.
+        """
+        profile = _species_flow_profile(inlet, num_species)
+        if profile is None:
+            times = np.array([self.elapsed_time])  # [s]
+            species_flow = _constant_species_flow(
+                inlet, num_species)[np.newaxis]  # [kg/s]
+            stated = inlet.mass_frac  # [-]
+        else:
+            times, species_flow = profile  # [s], [kg/s]
+            stated = inlet.y_inlet['mass_frac']  # [-]
+
+        mass_frac = _present_fractions(
+            np.atleast_2d(np.asarray(stated, dtype=float)),
+            species_flow.sum(axis=1))  # [-]
+
+        return (times, species_flow, mass_frac,
+                self._solid_fraction_profile(inlet))
+
+    @staticmethod
+    def _fill_idle_fractions(species_flow: np.ndarray, mass_frac: np.ndarray,
+                             own_frac: np.ndarray) -> np.ndarray:
+        """Give a composition to the idle samples that state none.
+
+        Parameters
+        ----------
+        species_flow : numpy.ndarray
+            Mass flow of each species at the samples [kg/s], shape
+            (num_samples, num_species).
+        mass_frac : numpy.ndarray
+            Mass fractions that the samples state [-], same shape.
+        own_frac : numpy.ndarray
+            Mass fractions of the inlet stream itself [-], shape
+            (num_species,), used if no sample carries flow.
+
+        Returns
+        -------
+        numpy.ndarray
+            Mass fractions [-], same shape, that sum to one in every row.
+
+        Raises
+        ------
+        PharmaPyValueError
+            If no sample carries flow and neither it nor the stream states
+            a composition.
+
+        Notes
+        -----
+        An idle sample whose fractions do not sum to one takes those of the
+        last sample with flow before it, or of the first one after it if
+        there is none. The species flows are linear between samples, so
+        that is the composition of the ribbon until it stops, or from when
+        it starts.
+        """
+        # Roundoff allowance of ``PharmaPy.Blenders._present_fractions``.
+        tolerance = 2 * mass_frac.shape[1] * ZERO_SENTINEL  # [-]
+        unstated = np.abs(mass_frac.sum(axis=1) - 1) > tolerance
+        if not np.any(unstated):
+            return mass_frac
+
+        filled = mass_frac.copy()  # [-]
+        flowing = np.flatnonzero(species_flow.sum(axis=1) > 0)
+        if flowing.size > 0:
+            latest = np.searchsorted(flowing, np.flatnonzero(unstated)) - 1
+            filled[unstated] = mass_frac[flowing[np.maximum(latest, 0)]]
+            return filled
+
+        try:
+            filled[unstated] = _present_fractions(
+                np.asarray(own_frac, dtype=float))
+        except PharmaPyValueError as error:
+            raise PharmaPyValueError(
+                'No ribbon enters the mill and the inlet states no '
+                'composition, so its outlet stream would have none. Give '
+                "the inlet a 'mass_frac' that sums to one.") from error
+
+        return filled
+
     def _ribbon(self, times: np.ndarray
                 ) -> Tuple[np.ndarray, np.ndarray, np.ndarray]:
         """Evaluate the ribbon that enters the mill at given times.
@@ -1298,10 +1503,17 @@ class RibbonMill:
         mass_frac : numpy.ndarray
             Mass fractions of the ribbon [-], shape
             (num_times, num_species). While nothing flows they are those
-            that the inlet states.
+            that the inlet states, see ``_fill_idle_fractions`` where it
+            states none.
         solid_fraction : numpy.ndarray
             Solid fraction of the ribbon [-], shape (num_times,); NaN if
             the inlet does not state it.
+
+        Raises
+        ------
+        PharmaPyValueError
+            If the inlet is no longer valid, or states no composition at
+            any time.
 
         Notes
         -----
@@ -1312,18 +1524,10 @@ class RibbonMill:
         ``PharmaPy.Blenders._present_fractions``.
         """
         inlet = self._Inlet
-        num_species = len(self.name_species)
-        profile = _species_flow_profile(inlet, num_species)
-        stated = self._solid_fraction_profile(inlet)
-        if profile is None:
-            sample_times = np.array([self.elapsed_time])  # [s]
-            stated_frac = _present_fractions(np.asarray(
-                inlet.mass_frac, dtype=float))[np.newaxis]  # [-]
-            species_flow = inlet.mass_flow * stated_frac  # [kg/s]
-        else:
-            sample_times, species_flow = profile  # [s], [kg/s]
-            stated_frac = _present_fractions(np.atleast_2d(np.asarray(
-                inlet.y_inlet['mass_frac'], dtype=float)))  # [-]
+        sample_times, species_flow, stated_frac, stated = self._samples(
+            inlet, len(self.name_species))  # [s], [kg/s], [-], [-]
+        stated_frac = self._fill_idle_fractions(
+            species_flow, stated_frac, inlet.mass_frac)  # [-]
 
         def at_times(samples: np.ndarray) -> np.ndarray:
             """Interpolate columns of samples of the inlet at the times.
@@ -1387,16 +1591,22 @@ class RibbonMill:
             If no stream has been assigned to ``Inlet``, or the profiles
             of the inlet start after the elapsed time of the mill.
         PharmaPyValueError
-            If the time arguments are invalid, the profiles of the inlet
-            are malformed, or the size model refuses the mill settings or
-            the solid fraction of the ribbon at a time at which ribbon
-            enters.
+            If the time arguments are invalid, the flow, the composition,
+            the solid fraction or the profiles of the inlet are invalid, or
+            the size model refuses the mill settings or the solid fraction
+            of the ribbon at a time at which ribbon enters.
 
         Notes
         -----
-        The mill is not integrated: each reported time is evaluated on its
-        own. A refusal raises before anything is published, so the mill is
-        left as it was. The two returned arrays are copies of those that
+        The mill is not integrated: each time is evaluated on its own. The
+        granules are evaluated at the two ends of the solve, at the samples
+        of the inlet between them and at the reported times. The outlet
+        carries all of these, so that a unit downstream receives the mass of
+        each species that entered whatever the ``time_grid``, and the size
+        model can refuse the ribbon at a sample that is not reported.
+
+        A failure raises before anything is published, so the mill is left
+        as it was. The two returned arrays are copies of those that
         ``result`` holds.
         """
         if self._Inlet is None:
@@ -1419,20 +1629,19 @@ class RibbonMill:
                     'then is unknown. Solve the ribbon mill on the time '
                     'axis of the unit that feeds it.')
 
-        if report_times is None:
-            between = np.array([]) if sample_times is None else sample_times[
-                (sample_times > start_time) & (sample_times < final_time)]
-            report_times = np.unique(np.concatenate(
-                [[start_time], between, [final_time]]))  # [s]
-        else:
-            # The result must not share the array of the caller.
-            report_times = report_times.copy()  # [s]
+        between = np.array([]) if sample_times is None else sample_times[
+            (sample_times > start_time) & (sample_times < final_time)]  # [s]
+        asked = np.array([]) if report_times is None else report_times  # [s]
+        times = np.unique(np.concatenate(
+            [[start_time], between, asked, [final_time]]))  # [s]
+        reported = np.arange(times.size) if report_times is None else \
+            np.searchsorted(times, report_times)
 
-        mass_flow, mass_frac, solid_fraction = self._ribbon(report_times)
+        mass_flow, mass_frac, solid_fraction = self._ribbon(times)
         milling = mass_flow > 0
-        parameters = np.full((report_times.size, len(PARAMETER_NAMES)),
+        parameters = np.full((times.size, len(PARAMETER_NAMES)),
                              np.nan)  # [-], [m], [m], [-], [-]
-        percentiles = np.full((report_times.size, len(REPORTED_PERCENTILES)),
+        percentiles = np.full((times.size, len(REPORTED_PERCENTILES)),
                               np.nan)  # [m]
         final = None
         if np.any(milling):
@@ -1451,21 +1660,23 @@ class RibbonMill:
             if milling[-1]:
                 final = BimodalWeibull(*parameters[-1])
 
-        self.retrieve_results(report_times, parameters, mass_flow, mass_frac,
-                              solid_fraction, percentiles, final)
+        self.retrieve_results(times, parameters, mass_flow, mass_frac,
+                              solid_fraction, percentiles, final, reported)
 
-        return report_times.copy(), parameters.copy()
+        return times[reported], parameters[reported]
 
     def retrieve_results(self, time: np.ndarray, parameters: np.ndarray,
                          mass_flow: np.ndarray, mass_frac: np.ndarray,
                          solid_fraction: np.ndarray, percentiles: np.ndarray,
-                         final: Optional[BimodalWeibull]) -> None:
+                         final: Optional[BimodalWeibull],
+                         reported: np.ndarray) -> None:
         """Publish the profiles, the elapsed time and the granule stream.
 
         Parameters
         ----------
         time : numpy.ndarray
-            Reported times [s], shape (num_times,).
+            Times of the outlet profiles [s], shape (num_times,), from the
+            start to the end of the solve.
         parameters : numpy.ndarray
             Parameters of the size distribution, [-], [m], [m], [-], [-],
             shape (num_times, 5); NaN while no ribbon enters.
@@ -1482,18 +1693,21 @@ class RibbonMill:
         final : BimodalWeibull or None
             Size distribution at the last time; None if no ribbon enters
             then.
+        reported : numpy.ndarray of int
+            Rows of the arrays above that ``result`` reports, shape
+            (num_reported,).
 
         Notes
         -----
-        ``result`` holds ``time`` [s], ``mass_flow`` [kg/s], ``mass_frac``
-        [-] with shape (num_times, num_species), ``ribbon_solid_fraction``
-        [-], the five parameters by their names in ``PARAMETER_NAMES`` and
-        ``d10``, ``d50`` and ``d90`` [m]. ``Outlet`` is a ``SolidStream``
-        with the final mass flow and mass fractions and the temperature
-        and pressure of the inlet. Its ``size_distribution`` attribute is
-        ``final``. It also carries the profiles of this solve, see
-        ``PharmaPy.Feeders._attach_outlet_profile``, with every quantity
-        of ``result`` but the time under its name.
+        At the reported times, ``result`` holds ``time`` [s], ``mass_flow``
+        [kg/s], ``mass_frac`` [-] with shape (num_reported, num_species),
+        ``ribbon_solid_fraction`` [-], the five parameters by their names in
+        ``PARAMETER_NAMES`` and ``d10``, ``d50`` and ``d90`` [m]. ``Outlet``
+        is a ``SolidStream`` with the final mass flow and mass fractions and
+        the temperature and pressure of the inlet. Its ``size_distribution``
+        attribute is ``final``. It also carries the profiles of this solve
+        at every ``time``, see ``PharmaPy.Feeders._attach_outlet_profile``,
+        with each quantity of ``result`` but the time under its name.
         """
         profiles = {'time': time, 'mass_flow': mass_flow,
                     'mass_frac': mass_frac,
@@ -1504,24 +1718,32 @@ class RibbonMill:
         for column, (name, _) in enumerate(REPORTED_PERCENTILES):
             profiles[name] = percentiles[:, column]
 
-        self.result = DynamicResult(self.states_di, self.fstates_di,
-                                    **profiles)
-        self.outputs = profiles
-        self.elapsed_time = float(time[-1])  # [s]
-
         inlet = self._Inlet
         final_flow = float(mass_flow[-1])  # [kg/s]
-        self.Outlet = SolidStream(
+        outlet = SolidStream(
             inlet.path_data, temp=inlet.temp, pres=inlet.pres,
             mass_flow=final_flow, mass_frac=mass_frac[-1].copy(),
             temp_ref=inlet.temp_ref)
-        if not hasattr(self.Outlet, 'vol'):
+        if not hasattr(outlet, 'vol'):
             # A stream built from its composition gains a volume flow with
             # its mass flow.
-            self.Outlet.updatePhase(mass_flow=final_flow)
+            outlet.updatePhase(mass_flow=final_flow)
 
-        self.Outlet.size_distribution = final
-        _attach_outlet_profile(self.Outlet, time, mass_flow, mass_frac)
+        outlet.size_distribution = final
+        _attach_outlet_profile(outlet, time, mass_flow, mass_frac)
         for name, values in profiles.items():
             if name not in ('time', 'mass_flow', 'mass_frac'):
-                self.Outlet.y_upstream[name] = values.copy()
+                outlet.y_upstream[name] = values.copy()
+
+        # Indexing with the rows copies, so the result and the outlet share
+        # no array.
+        outputs = {name: values[reported]
+                   for name, values in profiles.items()}
+        result = DynamicResult(self.states_di, self.fstates_di, **outputs)
+
+        # Nothing above changes the mill, so that a failure leaves the
+        # previous solve in place.
+        self.result = result
+        self.outputs = outputs
+        self.Outlet = outlet
+        self.elapsed_time = float(time[-1])  # [s]

@@ -11,11 +11,14 @@ screens and gaps are in m and mill speeds in rev/s. Runs in about a
 second, without Assimulo.
 """
 
+import copy
+import json
 import math
 
 import numpy as np
 import pytest
 
+from PharmaPy.Blenders import _species_flow_profile
 from PharmaPy.Errors import (PharmaPyNonImplementedError,
                              PharmaPySpecificationError, PharmaPyTypeError,
                              PharmaPyValueError)
@@ -24,6 +27,7 @@ from PharmaPy.Mills import (PARAMETER_NAMES, BimodalWeibull,
 from PharmaPy.Phases import SolidPhase
 from PharmaPy.RollerCompactors import JohansonCompaction, RollerCompactor
 from PharmaPy.Streams import LiquidStream, SolidStream
+from PharmaPy.ThermoModule import MissingPropertyError
 
 pytestmark = pytest.mark.unit
 
@@ -698,6 +702,283 @@ def test_outlet_stream_is_the_final_granules_with_their_profiles(path):
     by_species = result.retrieve_state('mass_frac')
     assert list(by_species) == ['A', 'B', 'C', 'D', 'solvent']
     np.testing.assert_array_equal(by_species['B'], result.mass_frac[:, 1])
+
+
+def _delivered(outlet):
+    """Integrate the species flows that a unit downstream reads.
+
+    Parameters
+    ----------
+    outlet : SolidStream
+        Outlet of a solved mill.
+
+    Returns
+    -------
+    numpy.ndarray
+        Mass of each species over the profiles of the outlet [kg], by the
+        trapezoidal rule, which is exact for flows that are linear between
+        the samples, shape (5,).
+    """
+    times, flows = _species_flow_profile(outlet, 5)  # [s], [kg/s]
+
+    return 0.5 * np.diff(times) @ (flows[1:] + flows[:-1])
+
+
+@pytest.mark.parametrize('times', [
+    [0.0, 20.0], [0.0, 10.0, 20.0], [4.0, 13.0, 20.0], [20.0]],
+    ids=['ends', 'samples', 'between_samples', 'end_only'])
+def test_outlet_carries_a_whole_ribbon_pulse_whatever_is_reported(path,
+                                                                  times):
+    # A pulse of 10 % A that rises to 2 g/s at 10 s and ends at 20 s holds
+    # 2 * 20 / 2 = 20 g: 2 g of A and 18 g of B.
+    mill = _mill()
+    mill.Inlet = _sampled_ribbon(
+        path, times=[0.0, 10.0, 20.0], flows=[0.0, 2.0e-3, 0.0],
+        api_fractions=[0.1] * 3, solid_fractions=[0.7] * 3)
+
+    time, parameters = mill.solve_unit(time_grid=times)
+
+    np.testing.assert_array_equal(time, times)
+    np.testing.assert_array_equal(mill.result.time, times)
+    assert parameters.shape == (len(times), 5)
+    assert mill.result.mass_flow.shape == (len(times),)
+    outlet = mill.Outlet
+    np.testing.assert_array_equal(outlet.time_upstream,
+                                  sorted({0.0, 10.0, 20.0, *times}))
+    np.testing.assert_allclose(_delivered(outlet),
+                               [2.0e-3, 18.0e-3, 0.0, 0.0, 0.0],
+                               rtol=ALGEBRAIC_RTOL)
+    # The outlet holds the granules of the peak, reported or not.
+    peak = list(outlet.time_upstream).index(10.0)
+    for name, expected in zip(PARAMETER_NAMES, HAND_PARAMETERS):
+        assert outlet.y_inlet[name][peak] == pytest.approx(
+            expected, rel=ALGEBRAIC_RTOL), name
+
+
+def test_outlets_of_consecutive_solves_carry_the_ribbon_once(path):
+    mill = _mill()
+    mill.Inlet = _sampled_ribbon(path)
+    # A flows at 0.2, 1.2 and 0.2 g/s at 0, 10 and 30 s, so at 0.95 g/s at
+    # 15 s; the ribbon flows at 2, 4, 3.25 and 1 g/s.
+    api_before = 0.5 * (10 * (0.2 + 1.2) + 5 * (1.2 + 0.95))  # [g]
+    api_after = 0.5 * 15 * (0.95 + 0.2)  # [g]
+    total_before = 0.5 * (10 * (2 + 4) + 5 * (4 + 3.25))  # [g]
+    total_after = 0.5 * 15 * (3.25 + 1)  # [g]
+
+    mill.solve_unit(time_grid=[15.0])
+    before = _delivered(mill.Outlet)  # [kg]
+    first_times = mill.Outlet.time_upstream
+    # The report starts after the elapsed time of the mill.
+    mill.solve_unit(time_grid=[24.0, 30.0])
+    after = _delivered(mill.Outlet)  # [kg]
+
+    np.testing.assert_array_equal(first_times, [0.0, 10.0, 15.0])
+    np.testing.assert_array_equal(mill.Outlet.time_upstream,
+                                  [15.0, 24.0, 30.0])
+    np.testing.assert_allclose(
+        1e3 * before[:2], [api_before, total_before - api_before],
+        rtol=ALGEBRAIC_RTOL)
+    np.testing.assert_allclose(
+        1e3 * after[:2], [api_after, total_after - api_after],
+        rtol=ALGEBRAIC_RTOL)
+
+
+def test_ribbon_is_refused_at_a_sample_that_is_not_reported(path):
+    mill = _mill()
+    # The outlet would carry granules at 10 s that the size model does not
+    # describe.
+    mill.Inlet = _sampled_ribbon(path, solid_fractions=[0.65, 0.95, 0.70])
+
+    with pytest.raises(PharmaPyValueError, match='is 0.95'):
+        mill.solve_unit(time_grid=[0.0, 30.0])
+    assert mill.elapsed_time == 0.0 and not hasattr(mill, 'result')
+
+
+def test_solve_that_cannot_build_its_outlet_leaves_the_previous_one(
+        path, tmp_path):
+    """A trace of a species without a solid density enters.
+
+    The volume flow of the outlet stream asks for that density after the
+    granules have been evaluated.
+    """
+    with open(path, encoding='utf-8') as source:
+        database = json.load(source)
+    database['solvent'].pop('rho_solid', None)
+    incomplete = tmp_path / 'compounds.json'
+    incomplete.write_text(json.dumps(database), encoding='utf-8')
+    mill = _mill()
+    mill.Inlet = _ribbon(str(incomplete))
+    mill.solve_unit(runtime=1.0)
+    result, outlet, outputs = mill.result, mill.Outlet, mill.outputs
+    values = copy.deepcopy(outputs)
+
+    wet = SolidStream(str(incomplete), mass_flow=2 * RIBBON_FLOW,
+                      mass_frac=[0.1, 0.899, 0.0, 0.0, 0.001])
+    wet.solid_fraction = 0.75
+    mill.Inlet = wet
+    with pytest.raises(MissingPropertyError, match='rho_solid'):
+        mill.solve_unit(runtime=2.0)
+
+    assert mill.result is result and mill.Outlet is outlet
+    assert mill.outputs is outputs and mill.elapsed_time == 1.0
+    for name, profile in values.items():
+        np.testing.assert_array_equal(mill.outputs[name], profile)
+        np.testing.assert_array_equal(getattr(mill.result, name), profile)
+    assert outlet.mass_flow == RIBBON_FLOW
+    assert outlet.size_distribution.fines_fraction == pytest.approx(
+        HAND_PARAMETERS[0], rel=ALGEBRAIC_RTOL)
+
+    # A retry continues from 1 s.
+    mill.Inlet = _ribbon(str(incomplete))
+    time, _ = mill.solve_unit(runtime=2.0)
+    np.testing.assert_array_equal(time, [1.0, 3.0])
+
+
+@pytest.mark.parametrize('name, value, message', [
+    ('mass_flow', -2.0e-3, 'mass_flow'),
+    ('mass_flow', np.nan, 'mass_flow'),
+    ('mass_frac', np.array([1.0]), 'shape'),
+    ('mass_frac', np.array([0.1, 0.5, 0.0, 0.0, 0.0]), 'sum to one'),
+    ('mass_frac', np.array([1.1, -0.1, 0.0, 0.0, 0.0]), 'nonnegative'),
+    ('solid_fraction', 1.2, 'solid_fraction')],
+    ids=['negative_flow', 'flow_not_finite', 'one_fraction',
+         'fractions_short', 'negative_fraction', 'solid_fraction'])
+def test_ribbon_changed_after_its_assignment_is_checked_again(
+        path, name, value, message):
+    mill = _mill()
+    mill.Inlet = _ribbon(path)
+    mill.solve_unit(runtime=5.0)
+    result, outlet = mill.result, mill.Outlet
+
+    setattr(mill.Inlet, name, value)
+    with pytest.raises(PharmaPyValueError, match=message):
+        mill.solve_unit(runtime=5.0)
+    assert mill.elapsed_time == 5.0
+    assert mill.result is result and mill.Outlet is outlet
+
+    # The assignment refuses the same stream.
+    with pytest.raises(PharmaPyValueError, match=message):
+        mill.Inlet = mill.Inlet
+
+
+def _staged_ribbon(path, flows, fractions):
+    """Build a ribbon in time from whole rows of mass fractions.
+
+    Parameters
+    ----------
+    path : str
+        Property database.
+    flows : sequence of float
+        Mass flow every 10 s from zero [kg/s], shape (num_samples,).
+    fractions : sequence of sequence of float
+        Mass fractions at those times [-], shape (num_samples, 5).
+
+    Returns
+    -------
+    SolidStream
+        Ribbon with a solid fraction of 0.7 throughout.
+    """
+    ribbon = _sampled_ribbon(
+        path, times=10.0 * np.arange(len(flows)), flows=flows,
+        api_fractions=[0.0] * len(flows), solid_fractions=[0.7] * len(flows))
+    ribbon.y_inlet['mass_frac'] = np.array(fractions, dtype=float)
+
+    return ribbon
+
+
+def test_idle_ribbon_without_a_composition_takes_that_of_its_flow(path):
+    """Rolls that stand state no composition: rows of zeros.
+
+    The ribbon takes the fractions with which it starts, and keeps those
+    with which it stopped until it starts again.
+    """
+    nothing = [0.0] * 5
+    ribbon = _staged_ribbon(
+        path, [0.0, 2.0e-3, 0.0, 0.0, 1.0e-3, 0.0],
+        [nothing, _powder_fractions(0.3), nothing, nothing,
+         _powder_fractions(0.2), nothing])
+    mill = _mill()
+    mill.Inlet = ribbon
+
+    mill.solve_unit(time_grid=[0.0, 5.0, 10.0, 20.0, 25.0, 30.0, 40.0, 50.0])
+
+    result = mill.result
+    np.testing.assert_allclose(
+        result.mass_frac[:, 0], [0.3, 0.3, 0.3, 0.3, 0.3, 0.3, 0.2, 0.2],
+        rtol=ALGEBRAIC_RTOL)
+    np.testing.assert_allclose(result.mass_frac.sum(axis=1), 1.0,
+                               rtol=ALGEBRAIC_RTOL)
+    np.testing.assert_array_equal(
+        np.isnan(result.d50),
+        [True, False, False, True, True, True, False, True])
+    # The stream of the final, idle time still has a composition.
+    outlet = mill.Outlet
+    assert outlet.mass_flow == 0.0 and outlet.size_distribution is None
+    np.testing.assert_allclose(outlet.mass_frac[:2], [0.2, 0.8],
+                               rtol=ALGEBRAIC_RTOL)
+    # 0.5 * 20 s * 2 g/s of 30 % A and 0.5 * 20 s * 1 g/s of 20 % A.
+    np.testing.assert_allclose(_delivered(outlet)[:2], [8.0e-3, 22.0e-3],
+                               rtol=ALGEBRAIC_RTOL)
+
+    # Reporting only the ribbon that flows works in the same way.
+    late = _mill()
+    late.Inlet = _staged_ribbon(path, [0.0, 2.0e-3],
+                                [nothing, _powder_fractions(0.3)])
+    late.solve_unit(time_grid=[10.0])
+    assert late.result.mass_frac[0, 0] == pytest.approx(0.3,
+                                                        rel=ALGEBRAIC_RTOL)
+
+
+def test_flowing_ribbon_without_a_composition_is_refused(path):
+    mill = _mill()
+    with pytest.raises(PharmaPyValueError, match='sum to one'):
+        mill.Inlet = _staged_ribbon(path, [1.0e-3, 2.0e-3],
+                                    [[0.0] * 5, _powder_fractions(0.3)])
+    assert mill.Inlet is None
+
+
+def test_ribbon_that_never_flows_takes_the_composition_of_its_stream(path):
+    nothing = [0.0] * 5
+    mill = _mill()
+    mill.Inlet = _staged_ribbon(path, [0.0, 0.0], [nothing, nothing])
+
+    mill.solve_unit(runtime=10.0)
+
+    np.testing.assert_allclose(
+        mill.result.mass_frac,
+        [_powder_fractions(RIBBON_API_FRACTION)] * 2, rtol=ALGEBRAIC_RTOL)
+    assert mill.Outlet.mass_flow == 0.0
+
+    # Nothing is left to build the outlet from when the stream states none
+    # either.
+    mill.Inlet.mass_frac = np.zeros(5)
+    with pytest.raises(PharmaPyValueError, match='states no composition'):
+        mill.solve_unit(runtime=10.0)
+    assert mill.elapsed_time == 10.0
+
+
+def test_granules_of_a_mill_are_not_milled_again(path):
+    measured = BimodalWeibull(0.305, 468e-6, 978e-6, 2.66, 4.06)
+    constant = _mill()
+    constant.Inlet = _ribbon(path)
+    constant.solve_unit(runtime=10.0)
+    # The flow stops at the end, so the outlet has no final distribution,
+    # but it carries the granules of the first 20 s.
+    stopped = _mill()
+    stopped.Inlet = _sampled_ribbon(path, flows=[2.0e-3, 4.0e-3, 0.0])
+    stopped.solve_unit(runtime=30.0)
+    assert stopped.Outlet.size_distribution is None
+    assert np.isfinite(stopped.Outlet.y_inlet['d50'][0])
+    # Granules without profiles.
+    granules = _ribbon(path)
+    granules.size_distribution = measured
+
+    second = RibbonMill(measured)
+    for inlet in (constant.Outlet, stopped.Outlet, granules):
+        with pytest.raises(PharmaPyNonImplementedError,
+                           match='size distribution'):
+            second.Inlet = inlet
+    assert second.Inlet is None
 
 
 def test_solve_needs_an_inlet_and_valid_time_arguments(path):

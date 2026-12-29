@@ -421,6 +421,56 @@ def test_fit_refuses_fewer_runs_than_coefficients(published):
                               published.parameters[rows])
 
 
+def _changed(values, row, column, value):
+    """Copy an array with one entry replaced.
+
+    Parameters
+    ----------
+    values : numpy.ndarray
+        The array, in its own units.
+    row, column : int
+        Position of the entry.
+    value : float
+        New value, in the unit of the column.
+
+    Returns
+    -------
+    numpy.ndarray
+        The changed copy.
+    """
+    changed = values.copy()
+    changed[row, column] = value
+
+    return changed
+
+
+@pytest.mark.parametrize('change, message', [
+    # A ribbon cannot be denser than its solid.
+    (lambda inputs, parameters: (_changed(inputs, 0, 4, 1.1), parameters),
+     "'ribbon_solid_fraction' .* at most 1 .*largest is 1.1"),
+    (lambda inputs, parameters: (_changed(inputs, 0, 2, -1.0), parameters),
+     'not negative'),
+    # Run 3 with more fines than granules, then with its modes swapped and
+    # with a shape that has a density without bound at zero size.
+    (lambda inputs, parameters: (inputs, _changed(parameters, 3, 0, 1.1)),
+     r"'fines_fraction' must be at most 1; got 1.1 at index \(3,\)"),
+    (lambda inputs, parameters: (inputs, _changed(parameters, 3, 1, 5e-3)),
+     r"'coarse_size' must be at least 'fines_size'.* at index \(3,\)"),
+    (lambda inputs, parameters: (inputs, _changed(parameters, 3, 4, 0.9)),
+     r"'coarse_shape' must exceed 1.* at index \(3,\)"),
+    (lambda inputs, parameters: (inputs[:0], parameters[:0]),
+     'hold no milling runs'),
+], ids=['solid_fraction', 'negative_speed', 'fines_fraction', 'sizes',
+        'shape', 'no_runs'])
+def test_fit_refuses_runs_that_cannot_exist(published, training, change,
+                                            message):
+    inputs, parameters = change(published.inputs[training],
+                                published.parameters[training])
+
+    with pytest.raises(PharmaPyValueError, match=message):
+        LinearGranuleSize.fit(inputs, parameters)
+
+
 @pytest.mark.parametrize('change, message', [
     (lambda inputs, parameters: (inputs[:-1], parameters),
      "'inputs' holds 22 runs and 'parameters' 23"),
@@ -454,9 +504,12 @@ def test_fit_refuses_arrays_that_do_not_match(published, training, change,
     (dict(input_ranges=PUBLISHED_RANGES[::-1]),
      "smallest value above the largest for 'upper_screen'"),
     (dict(input_ranges=PUBLISHED_RANGES * np.nan), "'input_ranges'"),
+    (dict(input_ranges=np.array([PUBLISHED_RANGES[0], [
+        3.15e-3, 1.6e-3, 100 / 60, 1.5e-3, 1.01]])),
+     "'ribbon_solid_fraction' .* at most 1"),
 ], ids=['coefficient_columns', 'coefficients_infinite',
         'coefficients_text', 'intercept_count', 'ranges_transposed',
-        'ranges_reversed', 'ranges_not_finite'])
+        'ranges_reversed', 'ranges_not_finite', 'solid_fraction_above_1'])
 def test_invalid_regressions_are_refused(changes, message):
     with pytest.raises(PharmaPyValueError, match=message):
         _hand_model(**changes)
