@@ -341,16 +341,19 @@ and the strength rise, as in Fig. 9 of Shahab et al. (2026).
 A thickness at which the tablet would be denser than its solid is refused,
 and the press stays at the end of its last solve. The compaction law also
 refuses a relative density from :math:`\rho_c / (1 - a)` on where that is
-below 1, the densest state that the Kawakita equation admits.
+below 1, the densest state that the Kawakita equation admits. Both limits hold
+at every time of a solve, also between the reported times, because a feed that
+changes in time changes the true density of the powder.
 
-Nominal point of PharmaPy 2.0
------------------------------
+Comparison with PharmaPy 2.0
+----------------------------
 
 Shahab et al. (2026, Table 1) run the turret at 20 rpm. With the feed frame
 15 rpm faster the speed ratio is 1.75, above the 1.6 of the slowest tablets
 behind the filling regression, so the press refuses it. A ``FillingEfficacy``
-with a wider range of the speed ratio extrapolates the regression, and with it
-the model returns the tablets of that paper.
+with a wider range of the speed ratio extrapolates the regression. The model
+then gives the tablet weight of that paper, but not its compression force and
+tensile strength at the stated thickness of 3 mm.
 
 .. testcode::
 
@@ -392,10 +395,13 @@ the model returns the tablets of that paper.
    2.5 mm: 7.9 kN, 5.6 MPa
 
 The paper reports tablets of 161 mg at about 8 kN and 5 MPa (section 4.1).
-The weight is that of the settings of its Table 1. The force and the strength
-are close to the values at a thickness of 2.5 mm, and not to those at the 3 mm
-of that table. A solve of zero duration, as above, reports the tablets at the
-current settings without advancing the press.
+The weight agrees at the settings of its Table 1. The force and the strength do
+not: at the 3 mm of that table the model gives little more than half of the
+reported values. It comes close to them at 2.5 mm, a thickness that the paper
+does not state. The cause of the difference is not known, so this is a
+comparison and not a reproduction of the nominal case. A solve of zero
+duration, as above, reports the tablets at the current settings without
+advancing the press.
 
 Fed by a blender
 ----------------
@@ -505,8 +511,13 @@ Limits of the model
   additive volumes. Shahab et al. (2026) take the mass-weighted mean of the
   true densities, which is 1298 kg/m\ :sup:`3` for this blend.
 - There is no energy balance: the tablets take the temperature and pressure of
-  the inlet. An inlet or a charge with a particle size distribution is
-  refused.
+  the inlet.
+- Particle sizes have no effect. The outlet of a solved ``RibbonMill`` is read
+  as a powder of its mass flow and composition: the size distribution and the
+  size profiles of the granules are ignored, and the tablets do not carry
+  them. The bulk density, the filling efficacy and the compaction law must then
+  be those of the granules. An inlet or a charge with the ``distrib`` of a
+  solid phase is refused.
 - After the last sample of a feed profile the feed keeps that sample.
 - The units are assigned to each other by hand, as above. Connecting them in a
   ``SimulationExec`` flowsheet is not supported yet.

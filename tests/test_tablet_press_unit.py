@@ -11,12 +11,15 @@ with the true densities of PharmaPy 2.0 written to a copy. Runs on SciPy,
 without Assimulo, in about a second.
 """
 
+import copy
 import json
 import re
+import shutil
 
 import numpy as np
 import pytest
 
+from PharmaPy.Blenders import _species_flow_profile
 from PharmaPy.Errors import (PharmaPyNonImplementedError,
                              PharmaPySpecificationError, PharmaPyTypeError,
                              PharmaPyValueError)
@@ -869,6 +872,10 @@ def test_thickness_that_presses_the_tablet_denser_than_its_solid_is_refused(
     message = str(error.value)
     assert 'main compression thickness of 0.002 m' in message
     assert 'got 1.033' in message
+    # A solve without a duration is refused in the same terms.
+    with pytest.raises(PharmaPyValueError,
+                       match='thickness of 0.002 m at 5 s: .* at most 1'):
+        press.solve_unit(runtime=0.0)
     assert press.elapsed_time == 5.0
     np.testing.assert_array_equal(press.hopper_mass, held)
     assert press.result.time[-1] == 5.0
@@ -936,14 +943,17 @@ def test_settings_outside_the_ranges_of_the_filling_law_are_refused(
     assert press.elapsed_time == 10.0
 
 
-def test_nominal_settings_of_pharmapy_2_give_the_tablets_it_reports(path):
+def test_comparison_with_the_tablets_that_pharmapy_2_reports(path):
     """Table 1 and section 4.1 of Shahab et al. (2026).
 
     The turret speed of 20 rev/min is below the 25 rev/min of the filling
     regression, so the law is given a speed range that takes it. The paper
     reports tablets of 161 mg, a force of around 8 kN and a strength of
-    5 MPa. The force and the strength follow at a thickness of 2.5 mm, and
-    not at the 3 mm of its Table 1.
+    5 MPa. Only the weight is reproduced at the settings of its Table 1. At
+    the 3 mm of that table the force and the strength are little more than
+    half of the reported ones, which the model approaches at 2.5 mm, a
+    thickness that the paper does not state. The difference is open in issue
+    #53 of PharmaPy-FDA/PharmaPy.
     """
     extrapolated = FillingEfficacy(
         **dict(SILICA_THESIS, speed_ratio_range=(1.4, 1.8)))
@@ -968,6 +978,9 @@ def test_nominal_settings_of_pharmapy_2_give_the_tablets_it_reports(path):
                                                          rel=HAND_RTOL)
     assert result.tensile_strength[-1] == pytest.approx(2.880683e6,
                                                         rel=HAND_RTOL)
+    # The reported 8 kN and 5 MPa do not follow at the stated thickness.
+    assert result.compression_force[-1] < 0.55 * 8.0e3
+    assert result.tensile_strength[-1] < 0.60 * 5.0e6
 
     press.main_compression_thickness = 2.5 * METRE_PER_MILLIMETRE
     press.solve_unit(runtime=10.0)
@@ -980,6 +993,188 @@ def test_nominal_settings_of_pharmapy_2_give_the_tablets_it_reports(path):
                                                         rel=HAND_RTOL)
     assert result.compression_force[-1] == pytest.approx(8.0e3, abs=1.0e3)
     assert result.tensile_strength[-1] == pytest.approx(5.0e6, abs=1.0e6)
+
+
+def _published(press):
+    """Copy what a solve publishes.
+
+    Parameters
+    ----------
+    press : TabletPress
+        Solved press.
+
+    Returns
+    -------
+    tuple
+        The result and outlet objects, then copies of the hopper masses
+        [kg], the elapsed time [s] and the reported profiles.
+    """
+    return (press.result, press.Outlet, press.hopper_mass.copy(),
+            press.elapsed_time, copy.deepcopy(press.outputs))
+
+
+def _assert_unchanged(press, before):
+    """Check that a failed solve left the previous one in place.
+
+    Parameters
+    ----------
+    press : TabletPress
+        Press after the failed solve.
+    before : tuple
+        What ``_published`` returned before it.
+    """
+    after = _published(press)
+    assert after[0] is before[0] and after[1] is before[1]
+    np.testing.assert_array_equal(after[2], before[2])
+    assert after[3] == before[3]
+    assert list(after[4]) == list(before[4])
+    for name, profile in before[4].items():
+        np.testing.assert_array_equal(after[4][name], profile)
+        np.testing.assert_array_equal(getattr(press.result, name), profile)
+
+
+@pytest.mark.parametrize('name, value, message', [
+    ('mass_flow', -1.0e-3, 'mass_flow'),  # [kg/s]
+    ('mass_flow', np.nan, 'mass_flow'),
+    # One entry would feed the whole flow of every species.
+    ('mass_frac', np.array([1.0]), 'shape'),  # [-]
+    ('mass_frac', np.array([0.1, 0.8, 0.0, 0.0, 0.0]), 'sum to one'),
+    ('mass_frac', np.array([1.1, -0.1, 0.0, 0.0, 0.0]), 'nonnegative'),
+])
+def test_inlet_changed_to_an_invalid_feed_is_refused_at_the_next_solve(
+        path, name, value, message):
+    press = _balanced_press(path, charge_api_fraction=0.30)
+    press.solve_unit(runtime=10.0)
+    before = _published(press)
+
+    setattr(press.Inlet, name, value)
+    with pytest.raises(PharmaPyValueError, match=message):
+        press.solve_unit(runtime=10.0)
+    _assert_unchanged(press, before)
+
+    # The assignment itself refuses the same stream.
+    invalid = press.Inlet
+    press.Inlet = _feed(path, press.production_rate)
+    valid = press.Inlet
+    with pytest.raises(PharmaPyValueError, match=message):
+        press.Inlet = invalid
+    assert press.Inlet is valid
+
+    press.solve_unit(runtime=10.0)
+    assert press.elapsed_time == 20.0
+
+
+def test_outlet_that_cannot_be_built_leaves_the_previous_solve(path,
+                                                               tmp_path):
+    """The property database disappears between two solves.
+
+    The outlet stream reads it again, after the integration has succeeded.
+    """
+    database = tmp_path / 'compounds.json'
+    shutil.copyfile(path, database)
+    press = _balanced_press(str(database), charge_api_fraction=0.30)
+    reference = _balanced_press(path, charge_api_fraction=0.30)
+    for unit in (press, reference):
+        unit.solve_unit(runtime=2.0)
+    before = _published(press)
+
+    database.unlink()
+    with pytest.raises(FileNotFoundError):
+        press.solve_unit(runtime=3.0)
+    _assert_unchanged(press, before)
+
+    # A retry continues from 2 s, not from the failed solve.
+    shutil.copyfile(path, database)
+    for unit in (press, reference):
+        unit.solve_unit(runtime=3.0)
+    assert press.elapsed_time == 5.0
+    np.testing.assert_array_equal(press.hopper_mass, reference.hopper_mass)
+
+
+def test_solver_failure_leaves_the_previous_solve(path):
+    """A press that is speeded up 1e12 s into a run.
+
+    Consecutive times are 1.2e-4 s apart there, more than the first step
+    that the tolerance asks for, so the solver gives up. Until then the
+    turret stands almost still and nothing is fed.
+    """
+    idle_speed = 1.0e-13  # [rev/s]
+    press = _press(turret_speed=idle_speed,
+                   feed_frame_speed=1.5 * idle_speed)
+    press.Phases = _charge(path)
+    press.Inlet = _feed(path, 0.0)
+    press.solve_unit(runtime=1e12)
+    before = _published(press)
+
+    press.turret_speed = TURRET_SPEED
+    press.feed_frame_speed = FEED_FRAME_SPEED
+    press.Inlet = _feed(path, press.production_rate, 0.50)
+    with pytest.raises(RuntimeError, match='tablet press integration failed'):
+        press.solve_unit(runtime=10.0)
+    _assert_unchanged(press, before)
+
+
+def _washed_out(path, charge_mass, **tolerances):
+    """Displace a charge of 10 % A by B over 60 turnovers of the hopper.
+
+    Parameters
+    ----------
+    path : str
+        Property database.
+    charge_mass : float
+        Mass of the charge [kg].
+    **tolerances
+        ``rtol`` [-] and ``atol`` [kg] of the solve.
+
+    Returns
+    -------
+    press : TabletPress
+        The solved press, with a report at every turnover.
+    states : numpy.ndarray
+        Hopper masses that the solve returned [kg], shape (61, 5).
+    """
+    press = _press()
+    production = press.production_rate  # [kg/s]
+    press.Phases = _charge(path, 0.10, mass=charge_mass)
+    press.Inlet = _feed(path, production, api_fraction=0.0)
+    _, states = press.solve_unit(
+        time_grid=charge_mass / production * np.arange(61), **tolerances)
+
+    return press, states
+
+
+def test_species_that_washes_out_ends_at_zero(path):
+    """After 60 turnovers 1e-26 of A is left, far below the tolerance.
+
+    The solver ends within its tolerance of zero on either side. A negative
+    mass would leave a negative mass fraction in the outlet, which the next
+    unit refuses.
+    """
+    charge_mass = 0.010  # [kg]
+
+    press, states = _washed_out(path, charge_mass)
+
+    result = press.result
+    expected = 0.10 * charge_mass * np.exp(-np.arange(61.0))  # [kg]
+    np.testing.assert_allclose(result.hopper_mass[:, 0], expected, rtol=0.0,
+                               atol=SOLVE_RTOL * expected[0])
+    assert np.all(result.hopper_mass >= 0)
+    assert np.all(result.mass_frac >= 0)
+    np.testing.assert_array_equal(states, result.hopper_mass)
+    np.testing.assert_array_equal(press.hopper_mass, states[-1])
+    times, species_flow = _species_flow_profile(press.Outlet, 5)
+    np.testing.assert_array_equal(times, result.time)
+    np.testing.assert_allclose(species_flow[:, 1],
+                               PRODUCTION * result.mass_frac[:, 1],
+                               rtol=HAND_RTOL)
+
+
+def test_negative_mass_beyond_the_tolerance_is_refused(path):
+    # At a relative tolerance of 1e-2 the washout of 0.1 kg ends at
+    # -2.3e-10 kg of A, beyond the absolute tolerance of 1e-10 kg, with the
+    # solver of SciPy (29 Dec 2026).
+    with pytest.raises(RuntimeError, match="negative hopper mass.*'rtol'"):
+        _washed_out(path, 0.1, rtol=1e-2)
 
 
 def test_precompression_force_follows_from_the_same_law(path):
@@ -1136,6 +1331,13 @@ def test_inlet_must_be_one_solid_stream(path):
     negative = _feed(path, PRODUCTION)
     negative.mass_flow = -1e-3
     with pytest.raises(PharmaPyValueError, match='mass_flow'):
+        press.Inlet = negative
+    # Valid profiles do not make up for it.
+    negative.time_upstream = np.array([0.0])  # [s]
+    negative.y_inlet = {
+        'mass_flow': np.array([PRODUCTION]),
+        'mass_frac': np.array([_powder_fractions(0.1)])}  # [kg/s], [-]
+    with pytest.raises(PharmaPyValueError, match="'mass_flow of an inlet'"):
         press.Inlet = negative
     assert press.Inlet is None
     assert press.hopper_mass is None

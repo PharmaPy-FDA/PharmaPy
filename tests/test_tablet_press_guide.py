@@ -438,14 +438,15 @@ def test_paper_settings_are_refused_then_extrapolated(page_run):
     assert result.tensile_strength[-1] == pytest.approx(
         PAPER_THIN_TENSILE_STRENGTH, rel=HAND_RTOL)
 
-    # What the page states of the reported tablets: the weight is that of
-    # the settings, and the force and the strength are nearer to the
-    # values at 2.5 mm than to those at 3 mm.
+    # What the page states of the reported tablets: the weight agrees, the
+    # force and the strength at the stated 3 mm are little more than half
+    # of the reported ones, and those at 2.5 mm come close to them.
     assert abs(PAPER_TABLET_MASS - REPORTED_TABLET_MASS) < 1.0e-6
     for name, reported in (('force', REPORTED_COMPRESSION_FORCE),
                            ('strength', REPORTED_TENSILE_STRENGTH)):
         assert (abs(tablets[2.5][name] - reported)
                 < 0.3 * abs(tablets[3.0][name] - reported)), name
+        assert 0.5 < tablets[3.0][name] / reported < 0.6, name
 
 
 def test_line_hopper_takes_the_blend_less_the_tablets(page_run):

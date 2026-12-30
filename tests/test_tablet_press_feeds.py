@@ -6,9 +6,10 @@ settings. The expected values are closed forms: the hopper content is the
 charge plus the trapezoids of the feed less the tablets made, and a hopper
 fed what the press draws relaxes exponentially to a composition that
 changes linearly in time. The profiles are written by hand, or come from
-solved feeders and a solved blender, built by ``test_blender_feeds.py``.
-The press is the one of ``test_tablet_press_unit.py``. Runs on SciPy,
-without Assimulo; the module takes about 4 s, most of it in the blender.
+solved feeders and a solved blender, built by ``test_blender_feeds.py``,
+or from a solved mill, built by ``test_ribbon_mill_unit.py``. The press is
+the one of ``test_tablet_press_unit.py``. Runs on SciPy, without Assimulo;
+the module takes about 5 s, most of it in the blender.
 """
 
 import json
@@ -17,9 +18,10 @@ import warnings
 
 import numpy as np
 import pytest
-from scipy.integrate import trapezoid
+from scipy.integrate import quad, trapezoid
 
 from PharmaPy.Errors import PharmaPySpecificationError, PharmaPyValueError
+from PharmaPy.TabletPresses import TabletCompaction
 from PharmaPy.ThermoModule import MissingPropertyError
 
 from test_blender_feeds import (API_CHARGE, API_FLOW, EXCIPIENT_CHARGE,
@@ -28,11 +30,14 @@ from test_blender_feeds import (API_CHARGE, API_FLOW, EXCIPIENT_CHARGE,
                                 REFILL_STOP_MASS, _blender, _feeder)
 from test_roller_compactor_feeds import (_fed_mass, _relaxed_volume,
                                          _sampled_stream, _species_flow)
+from test_ribbon_mill_unit import _mill, _sampled_ribbon
+from test_tablet_compaction_law import PARAMETERS, STIFF
 from test_tablet_press_unit import (ALGEBRAIC_RTOL, BULK_DENSITY,
                                     CHARGE_MASS, HAND_RTOL, HOPPER_AREA,
-                                    PRODUCTION, _charge, _feed,
+                                    METRE_PER_MILLIMETRE, PRODUCTION,
+                                    _assert_unchanged, _charge, _feed,
                                     _in_die_density, _powder_fractions,
-                                    _press, _press_database)
+                                    _press, _press_database, _published)
 
 pytestmark = pytest.mark.unit
 
@@ -211,6 +216,209 @@ def test_composition_bump_between_two_reports_reaches_the_tablets(path):
     # The denser API lowers the relative density in the die, and the force
     # with it by 2 %.
     assert result.compression_force[6] < 0.99 * result.compression_force[0]
+
+
+@pytest.mark.parametrize('api_change', [
+    # An excess and the same deficit: the mass fed is that of a steady feed.
+    pytest.param([0.0, 0.1, 0.0, -0.1, 0.0], id='excess-then-deficit'),
+    # The mean of the excess in the hopper cancels over the 20 s as well.
+    pytest.param([0.0, 0.05, -0.1, 0.05, 0.0], id='excess-around-deficit'),
+])
+@pytest.mark.parametrize('lead', [100.0, 1000.0])
+def test_composition_change_without_net_excess_reaches_the_tablets(
+        path, api_change, lead):
+    """The feed gains and loses the same API within 20 s of a steady run.
+
+    The balance is that of the composition bump above. The feed is back
+    where it was after the 20 s and has brought no extra API, but tablets of
+    another composition have been made in between. A solver step across the
+    20 s shows none of it at its end.
+    """
+    charge_mass = 0.1  # [kg]
+    sample_times = np.concatenate(
+        [[0.0], lead + np.array([0.0, 5.0, 10.0, 15.0, 20.0, 50.0])])  # [s]
+    feed_api_fraction = 0.10 + np.array([0.0] + api_change + [0.0])  # [-]
+    press = _press()
+    production = press.production_rate  # [kg/s]
+    press.Phases = _charge(path, 0.10, mass=charge_mass)
+    press.Inlet = _sampled_stream(path, sample_times, np.full(7, production),
+                                  feed_api_fraction)
+
+    press.solve_unit(time_grid=sample_times)
+
+    api_mass = _relaxed_volume(
+        sample_times, sample_times, production * feed_api_fraction,
+        production / charge_mass, 0.10 * charge_mass)  # [kg]
+    result = press.result
+    np.testing.assert_allclose(result.hopper_mass[:, 0], api_mass,
+                               rtol=SOLVE_RTOL)
+    np.testing.assert_allclose(result.hopper_mass[:, 1],
+                               charge_mass - api_mass, rtol=SOLVE_RTOL)
+    np.testing.assert_allclose(result.mass_frac[:, 0], api_mass / charge_mass,
+                               rtol=SOLVE_RTOL)
+    np.testing.assert_allclose(
+        result.in_die_density,
+        _in_die_density(press, api_mass / charge_mass), rtol=SOLVE_RTOL)
+    # What the change leaves in the hopper is far above the tolerance.
+    assert abs(api_mass[5] / api_mass[0] - 1.0) > 100 * SOLVE_RTOL
+
+
+@pytest.mark.parametrize('solve', [
+    dict(time_grid=[10.0, 110.0]), dict(time_grid=[10.0, 60.0, 110.0]),
+    dict(runtime=100.0)], ids=['ends', 'ends-and-sample', 'runtime'])
+@pytest.mark.parametrize('parameters, thickness, message', [
+    # The solid of a tablet of B, 156.8642 mg / 1280 kg/m**3 = 122.5502
+    # mm**3, in a closed die of 50.26548 * 2.07 + 16.63536 = 120.6849 mm**3
+    # is 1.015; with 20 % A it is 0.9904.
+    pytest.param(PARAMETERS, 2.07 * METRE_PER_MILLIMETRE,
+                 'at most 1; got 1.015', id='solid'),
+    # In 50.26548 * 2.88 + 16.63536 = 161.3999 mm**3 it is 0.7593, above
+    # the 0.75 at which this Kawakita equation ends; with 20 % A it is
+    # 0.7406.
+    pytest.param(STIFF, 2.88 * METRE_PER_MILLIMETRE,
+                 '0.7593 is not below 0.75, the densest state',
+                 id='kawakita'),
+])
+def test_compact_too_dense_between_two_reports_is_refused(
+        path, parameters, thickness, message, solve):
+    """An empty hopper passes on a feed that loses its API for a moment.
+
+    The feed is what the press draws, so the tablets have its composition:
+    20 % A at 10 and 110 s, and pure B, which is lighter and fills more of
+    the die, at 60 s.
+    """
+    press = _press(main_compression_thickness=thickness,
+                   compaction=TabletCompaction(**parameters))
+    production = press.production_rate  # [kg/s]
+    press.Inlet = _feed(path, production, 0.20)
+    press.solve_unit(runtime=10.0)
+    before = _published(press)
+    press.Inlet = _sampled_stream(path, [10.0, 60.0, 110.0],
+                                  np.full(3, production), [0.20, 0.0, 0.20])
+
+    with pytest.raises(PharmaPyValueError,
+                       match=re.escape(message)) as error:
+        press.solve_unit(**solve)
+
+    assert f'thickness of {thickness:g} m at 60 s:' in str(error.value)
+    _assert_unchanged(press, before)
+
+    # A thicker tablet leaves room for the solid of both feeds.
+    press.main_compression_thickness = 3.0 * METRE_PER_MILLIMETRE
+    press.solve_unit(**solve)
+    assert press.elapsed_time == 110.0
+
+
+@pytest.mark.parametrize('solve', [dict(time_grid=[0.0, 200.0]),
+                                   dict(runtime=200.0)],
+                         ids=['ends', 'runtime'])
+def test_compact_that_is_densest_between_two_samples_is_checked(path, solve):
+    """A hopper of 40 % A whose feed starts as B and returns to 40 % A.
+
+    The press is fed what it draws, ``P``, so its content ``M`` stays and
+    its API fraction ``c`` follows ``dc/dt = P / M * (c_feed(t) - c)``. It
+    falls until the rising feed meets it, which is where the tablets are
+    densest. With ``c_feed = b * t`` and ``k = P / M``::
+
+        c(t) = b * t - b / k + (0.40 + b / k) * exp(-k * t)
+
+    meets ``b * t`` at ``ln(1 + 0.40 * k / b) / k``, 58.1 s, between the
+    samples at 0 and 100 s.
+    """
+    charge_mass = 0.1  # [kg]
+    ramp = 0.40 / 100.0  # [1/s], API fraction of the feed per second
+    production = _press().production_rate  # [kg/s]
+    rate = production / charge_mass  # [1/s]
+    peak_time = np.log(1.0 + 0.40 * rate / ramp) / rate  # [s]
+    lowest = ramp * peak_time  # [-], API fraction
+    assert 58.0 < peak_time < 58.2 and 0.23 < lowest < 0.24
+
+    def closed_to(in_die_density):
+        """Build a press whose densest tablet has a given relative density.
+
+        Parameters
+        ----------
+        in_die_density : float
+            Relative density of the compact at the peak [-].
+
+        Returns
+        -------
+        TabletPress
+            Press with the charge and the feed above.
+        """
+        press = _press()
+        tooling = press.tooling
+        # The closed die takes the same solid at this relative density.
+        closed_die = (_in_die_density(press, lowest) / in_die_density
+                      * tooling.compact_volume(
+                          press.main_compression_thickness))  # [m**3]
+        press.main_compression_thickness = (
+            closed_die - 2.0 * tooling.cup_volume) / tooling.punch_area
+        press.Phases = _charge(path, 0.40, mass=charge_mass)
+        press.Inlet = _sampled_stream(
+            path, [0.0, 100.0, 200.0], np.full(3, production),
+            [0.0, 0.40, 0.40])
+        return press
+
+    # One part in 1e7 on either side of a tablet without pores. No solver
+    # step lands that close to the peak.
+    dense = closed_to(1.0 + 1e-7)
+    with pytest.raises(PharmaPyValueError, match='at most 1') as error:
+        dense.solve_unit(**solve)
+    reported = float(re.search(r' m at ([0-9.e+-]+) s:',
+                               str(error.value)).group(1))  # [s]
+    # The message carries six significant figures.
+    assert reported == pytest.approx(peak_time, rel=1e-5)
+    assert dense.elapsed_time == 0.0
+    assert not hasattr(dense, 'result')
+    assert not hasattr(dense, 'Outlet')
+
+    porous = closed_to(1.0 - 1e-7)
+    porous.solve_unit(**solve)
+    assert porous.elapsed_time == 200.0
+    assert porous.result.in_die_density.max() < 1.0
+
+
+@pytest.mark.parametrize('end', [
+    pytest.param(60.0, id='ribbon-to-the-end'),
+    pytest.param(80.0, id='ribbon-stopped')])
+def test_granules_of_a_solved_mill_are_pressed_without_their_sizes(path, end):
+    """The press reads the flow and the composition of the granules only.
+
+    The mill states their sizes as profiles and as a final distribution,
+    which is None if the ribbon has stopped by the end. The sizes change
+    nothing in the press and do not reach the tablets.
+    """
+    times = np.array([0.0, 20.0, 60.0, 80.0])  # [s]
+    flow = PRODUCTION * np.array([1.0, 1.2, 1.2, 0.0])  # [kg/s]
+    api_fraction = np.array([0.10, 0.30, 0.20, 0.20])  # [-]
+    mill = _mill()
+    mill.Inlet = _sampled_ribbon(
+        path, times=times, flows=flow, api_fractions=api_fraction,
+        solid_fractions=np.array([0.65, 0.75, 0.70, 0.70]))
+    mill.solve_unit(runtime=end)
+    granules = mill.Outlet
+    assert (granules.size_distribution is None) == (end == 80.0)
+    assert np.isfinite(granules.y_inlet['d50'][0])
+
+    pressed = []
+    for inlet in (granules,
+                  _sampled_stream(path, times, flow, api_fraction)):
+        press = _press()
+        press.Phases = _charge(path)
+        press.Inlet = inlet
+        press.solve_unit(time_grid=[0.0, 30.0, end])
+        pressed.append(press)
+
+    for name in ('hopper_mass', 'mass_frac', 'tensile_strength'):
+        np.testing.assert_allclose(getattr(pressed[0].result, name),
+                                   getattr(pressed[1].result, name),
+                                   rtol=SOLVE_RTOL)
+    # The granules did change the hopper, which was charged with 10 % A.
+    assert pressed[0].result.mass_frac[-1, 0] > 0.11
+    tablets = pressed[0].Outlet
+    assert not hasattr(tablets, 'size_distribution')
+    assert set(tablets.y_inlet) == set(pressed[1].Outlet.y_inlet)
 
 
 def test_feed_pause_that_empties_the_hopper_between_two_steps_is_refused(
@@ -471,6 +679,76 @@ def test_empty_hopper_passes_on_the_feed_of_that_time(path):
     assert result.hopper_mass[-1].sum() == pytest.approx(
         5.0 * production, rel=SOLVE_RTOL)
     assert 0.10 < result.mass_frac[-1, 0] < 0.30
+
+
+@pytest.mark.parametrize('solves', [
+    pytest.param([dict(runtime=150.0)], id='one-solve'),
+    pytest.param([dict(time_grid=[0.0, 25.0, 100.0, 125.0, 150.0])],
+                 id='grid'),
+    pytest.param([dict(runtime=100.0), dict(runtime=50.0)],
+                 id='two-solves')])
+def test_empty_hopper_starts_to_fill_with_the_powder_of_that_time(
+        path, solves):
+    """A hopper that passes its feed on for 100 s and then fills.
+
+    The feed is the production ``P`` until 100 s, with an API fraction that
+    falls from 1 to 0 and returns. From there on the API stays at ``P`` and
+    B rises from zero to ``P`` in 50 s. With ``s`` the time since then, the
+    content is ``P * s ** 2 / 100``, and the API in it, which the press
+    draws at ``P`` times its fraction, is::
+
+        m(s) = P * integral from 0 to s of exp(100 / s - 100 / u) du
+             = P * integral from 0 to infinity of
+                   100 * exp(-z) / (z + 100 / s) ** 2 dz
+
+    The first powder that the hopper keeps is therefore A. Its mass is far
+    below the solver error of the 0.17 kg of tablets made before, which must
+    not show in its composition, nor in the relative density in the die that
+    the press checks.
+    """
+    press = _press()
+    production = press.production_rate  # [kg/s]
+    press.Inlet = _sampled_stream(
+        path, [0.0, 50.0, 100.0, 150.0],
+        production * np.array([1.0, 1.0, 1.0, 2.0]), [1.0, 0.0, 1.0, 0.5])
+
+    results = []
+    for solve in solves:
+        press.solve_unit(rtol=1e-8, **solve)
+        results.append(press.result)
+    times = np.concatenate([result.time for result in results])  # [s]
+    hopper = np.concatenate([result.hopper_mass for result in results])
+    api_fraction = np.concatenate(
+        [result.mass_frac[:, 0] for result in results])  # [-]
+
+    # Nothing stays in the hopper until 100 s and the tablets are the feed.
+    empty = times <= 100.0
+    np.testing.assert_allclose(
+        hopper[empty], 0.0, rtol=0.0,
+        atol=ALGEBRAIC_RTOL * 100.0 * production)
+    np.testing.assert_allclose(
+        api_fraction[empty], np.abs(1.0 - times[empty] / 50.0),
+        rtol=ALGEBRAIC_RTOL, atol=ALGEBRAIC_RTOL)
+
+    filling = times[~empty] - 100.0  # [s]
+    api_mass = production * np.array([
+        quad(lambda z: 100.0 * np.exp(-z) / (z + 100.0 / since) ** 2,
+             0.0, np.inf, epsabs=0.0, epsrel=1e-10)[0]
+        for since in filling])  # [kg]
+    content = production * filling ** 2 / 100.0  # [kg]
+    # Before the hopper holds ten times the absolute tolerance the rounding
+    # of the 0.17 kg fed is not small beside its content.
+    resolved = content > 1.0e-9  # [kg]
+    assert resolved.sum() >= 2
+    # A relative tolerance of 1e-8 holds the 0.26 kg of tablets to 3e-9 kg.
+    np.testing.assert_allclose(hopper[~empty][:, 0], api_mass, rtol=1e-5,
+                               atol=1e-8)
+    np.testing.assert_allclose(hopper[~empty].sum(axis=1), content,
+                               rtol=SOLVE_RTOL, atol=1e-12)
+    np.testing.assert_allclose(api_fraction[~empty][resolved],
+                               (api_mass / content)[resolved], rtol=1e-4)
+    # The B fed since 100 s shows in the tablets at the end.
+    assert 0.5 < api_fraction[-1] < 0.8
 
 
 def test_profile_without_flow_leaves_an_empty_hopper_nothing_to_press(path):
