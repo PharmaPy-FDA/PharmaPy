@@ -124,6 +124,50 @@ This file gathers literature cited by PharmaPy source, tests, and documentation.
   `NetworkGranuleSize`; Table 3, mill settings of the `RibbonMill` examples
   and tests.
 
+## Tableting
+
+- Bachawala, S. (2024). Rational function framework to integrate tableting
+  reduced order models with upstream unit operations. PhD thesis, Purdue
+  University. DOI: https://doi.org/10.25394/PGS.27214431.v1. Table 4.17 and
+  section 4.2, filling regression of the `TabletPress` examples and tests.
+- Bachawala, S.; Nasilowski, D. T.; Gonzalez, M. (2025). Rational
+  function-based approach for integrating tableting reduced-order models with
+  upstream unit operations: Lubricants and glidants case study.
+  Pharmaceuticals, 18(10), 1514. DOI: https://doi.org/10.3390/ph18101514.
+  Eq. 4 and Tables 5 and 6, `FillingEfficacy`; Eqs. 2 and 9, `DieTooling`;
+  Eqs. 5 to 8, `TabletCompaction`.
+- Gonzalez, M. (2019). Generalized loading-unloading contact laws for
+  elasto-plastic spheres with bonding strength. Journal of the Mechanics and
+  Physics of Solids, 122, 633-656.
+  DOI: https://doi.org/10.1016/j.jmps.2018.09.023. Elastic recovery of
+  `TabletCompaction`.
+- Huang, Y.-S. (2023). Digital twin development and advanced process control
+  for continuous pharmaceutical manufacturing. PhD thesis, Purdue University.
+  DOI: https://doi.org/10.25394/PGS.23735379.v1. Eqs. 3.16 and 3.17, hopper
+  of `TabletPress`; Eqs. 4.9 to 4.11, pre-compression force.
+- Kawakita, K.; Lüdde, K.-H. (1971). Some considerations on powder compression
+  equations. Powder Technology, 4(2), 61-68.
+  DOI: https://doi.org/10.1016/0032-5910(71)80001-3. Compression equation of
+  `TabletCompaction`.
+- Kuentz, M.; Leuenberger, H. (2000). A new theoretical approach to tablet
+  strength of a binary mixture consisting of a well and a poorly compactable
+  substance. European Journal of Pharmaceutics and Biopharmaceutics, 49(2),
+  151-159. DOI: https://doi.org/10.1016/S0939-6411(99)00078-8. Tensile
+  strength of `TabletCompaction`.
+- Shahab, M.; Bachawala, S.; Gonzalez, M.; Nagy, Z.; Reklaitis, G. (2025). A
+  hybrid system for design space estimation in a rotary tablet press.
+  International Journal of Pharmaceutics, 678, 125663.
+  DOI: https://doi.org/10.1016/j.ijpharm.2025.125663. Section 3.1, press
+  settings of the tablets behind the filling regression of the `TabletPress`
+  examples and tests.
+- Shahab, M.; Matsunami, K.; Nagy, Z. K.; Reklaitis, G. V. (2026). PharmaPy 2.0:
+  Dynamic process modeling and analysis of end-to-end continuous pharmaceutical
+  manufacturing. Computers and Chemical Engineering, 209, 109593.
+  DOI: https://doi.org/10.1016/j.compchemeng.2026.109593. Appendix E,
+  `DieTooling`, `FillingEfficacy`, `TabletCompaction` and `TabletPress`;
+  Tables 1 and E.8, press, powder and settings of the `TabletPress` examples
+  and tests.
+
 ## Numerical Linear Algebra
 
 - Golub, G. H.; Van Loan, C. F. (2013). Matrix Computations, 4th ed. Johns

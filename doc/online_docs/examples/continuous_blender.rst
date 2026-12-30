@@ -251,6 +251,9 @@ The refill makes the excipient feeder overfeed for a few seconds. The blender
 spreads that disturbance over its residence time, so the blend shows less than
 half of it, together with a dip of its API fraction.
 
+A :doc:`roller_compactor` or a :doc:`tablet_press` that is given the outlet of
+the blender reads its profiles in the same way.
+
 Comparison with Fig. 5a
 ~~~~~~~~~~~~~~~~~~~~~~~
 

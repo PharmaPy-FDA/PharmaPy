@@ -60,3 +60,11 @@ Mills
    :members:
    :undoc-members:
    :show-inheritance:
+
+Tablet Presses
+==============
+
+.. automodule:: PharmaPy.TabletPresses
+   :members:
+   :undoc-members:
+   :show-inheritance:

@@ -1156,7 +1156,7 @@ class RollerCompactor:
             Samples of the feed strictly inside the step [s], increasing.
         ribbon_rate : callable
             Species flows of the ribbon [kg/s] at given times and states,
-            see ``solve_unit``.
+            see ``solve_unit``. Its last axis sets ``num_species``.
         rtol : float
             Relative tolerance of the solver [-].
         atol : float
@@ -1187,17 +1187,18 @@ class RollerCompactor:
         drawn = np.cumsum(
             half_spans * np.einsum('j,ijk->ik', weights, rate),
             axis=0)  # [kg]
-        unfed = step(nodes).T[:, :-2]  # [kg]
+        unfed = step(nodes).T[:, :rate.shape[-1]]  # [kg]
         tolerance = atol + rtol * np.abs(unfed).max(axis=0)  # [kg]
 
         return bool(np.any(np.abs(unfed[1:] - unfed[0] + drawn)
                            > FEED_CHECK_FACTOR * tolerance))
 
-    def _integrate(self, model: Callable, ribbon_rate: Callable,
+    @staticmethod
+    def _integrate(model: Callable, ribbon_rate: Callable,
                    sample_times: np.ndarray, initial: np.ndarray,
                    start_time: float, final_time: float, rtol: float,
-                   atol: float) -> Tuple[np.ndarray, np.ndarray,
-                                         OdeSolution]:
+                   atol: float, unit: str = 'roller compactor'
+                   ) -> Tuple[np.ndarray, np.ndarray, OdeSolution]:
         """Integrate the balances without missing a change of the feed.
 
         Parameters
@@ -1210,21 +1211,25 @@ class RollerCompactor:
         sample_times : numpy.ndarray
             Samples of the feed [s], increasing.
         initial : numpy.ndarray
-            Hopper masses [kg], roll pressure [Pa] and roll speed [rev/s]
-            at the start, shape (num_species + 2,).
+            States at the start, shape (num_states,): the hopper masses
+            [kg], then any other state of the unit, which for the roller
+            compactor are the roll pressure [Pa] and roll speed [rev/s].
         start_time, final_time : float
             Limits of the solve [s].
         rtol : float
             Relative tolerance of the states [-].
         atol : float
             Absolute tolerance of the states, in the unit of each.
+        unit : str, optional
+            Name of the unit for the error message. ``TabletPress`` draws
+            its hopper in the same way and shares this method.
 
         Returns
         -------
         times : numpy.ndarray
             Start and steps of the solver [s], shape (num_steps + 1,).
         states : numpy.ndarray
-            States at those times, shape (num_steps + 1, num_species + 2).
+            States at those times, shape (num_steps + 1, num_states).
         interpolant : OdeSolution
             States as a function of time.
 
@@ -1246,13 +1251,13 @@ class RollerCompactor:
             message = solver.step()
             if solver.status == 'failed':
                 raise RuntimeError(
-                    f'The roller compactor integration failed: {message}')
+                    f'The {unit} integration failed: {message}')
 
             step = solver.dense_output()
             skipped = sample_times[(sample_times > step.t_min)
                                    & (sample_times < step.t_max)]
-            if skipped.size and self._skips_feed(step, skipped, ribbon_rate,
-                                                 rtol, atol):
+            if skipped.size and RollerCompactor._skips_feed(
+                    step, skipped, ribbon_rate, rtol, atol):
                 solver = BDF(model, times[-1], states[-1], skipped[0],
                              rtol=rtol, atol=atol)
                 continue
