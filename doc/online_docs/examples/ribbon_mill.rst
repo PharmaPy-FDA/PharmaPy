@@ -255,10 +255,16 @@ linearly between its samples. ``result`` holds the profiles ``time`` [s],
 ``mass_flow`` [kg/s], ``mass_frac`` [-], ``ribbon_solid_fraction`` [-], the
 five parameters ``fines_fraction`` [-], ``fines_size`` [m], ``coarse_size``
 [m], ``fines_shape`` [-] and ``coarse_shape`` [-], and the sizes ``d10``,
-``d50`` and ``d90`` [m]. ``Outlet`` is a ``SolidStream`` with the final flow
-and composition, the final distribution as its ``size_distribution``
-attribute, and the same profiles for a unit downstream. While no ribbon
-enters, no granules leave, and the parameters and sizes are reported as NaN.
+``d50`` and ``d90`` [m]. While no ribbon enters, no granules leave, and the
+parameters and sizes are reported as NaN.
+
+``Outlet`` is a ``SolidStream`` with the final flow and composition and the
+final distribution as its ``size_distribution`` attribute. It carries the same
+quantities as profiles for a unit downstream, at the start and the end of the
+solve, at every sample of the ribbon between them and at the reported times.
+The mass of each species that leaves the mill is therefore that of the ribbon,
+also when a coarse ``time_grid`` skips samples. The size model is evaluated at
+all of these times, so it can refuse a ribbon at a sample that is not reported.
 
 Shahab et al. (2026, Fig. 8) step the roll pressure to 90 bar. That ribbon is
 denser than any of the milling runs, so the regression refuses it, and the
@@ -319,6 +325,8 @@ Limits of the model
   bulk or tapped density.
 - There is no energy balance: the granules take the temperature and pressure
   of the inlet.
+- The mill takes a ribbon only: the granules that leave one mill cannot be
+  given to another.
 - After the last sample of a ribbon profile the ribbon keeps that sample.
 - The units are assigned to each other by hand, as above. Connecting them in a
   ``SimulationExec`` flowsheet is not supported yet.

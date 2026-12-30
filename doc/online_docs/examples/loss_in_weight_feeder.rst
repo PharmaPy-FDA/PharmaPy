@@ -274,8 +274,10 @@ Limits of the model
   resumes from the held speed without a step, which is an assumption. So is the
   restart from rest after a setpoint cut.
 - ``Outlet`` carries the mass-flow and composition profiles of the last solve,
-  which a :doc:`continuous_blender` reads when it is given that outlet. The
-  feeder cannot yet feed another unit through the connections of a
+  which a :doc:`continuous_blender` reads when it is given that outlet.
+  The outlet samples every solver step, including refill switches, even
+  when ``time_grid`` requests only a few rows in ``result``. The feeder
+  cannot yet feed another unit through the connections of a
   ``SimulationExec`` flowsheet.
 
 References

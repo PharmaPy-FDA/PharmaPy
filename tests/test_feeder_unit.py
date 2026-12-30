@@ -442,24 +442,33 @@ def test_outlet_is_a_solid_stream_of_the_charge(path):
 
 
 def test_outlet_carries_the_profiles_of_the_solve(path):
+    """Check both time bases against the analytical startup curve."""
     feeder = _constant_feeder(path)
     time_grid = np.array([0.0, 3.0, 10.0, 25.0])  # [s]
 
     feeder.solve_unit(time_grid=time_grid)
 
     outlet = feeder.Outlet
-    np.testing.assert_array_equal(outlet.time_upstream, time_grid)
+    np.testing.assert_array_equal(feeder.result.time, time_grid)
+    np.testing.assert_allclose(feeder.result.mass_flow,
+                               _constant_case(time_grid)['mass_flow'],
+                               rtol=SOLVER_RTOL)
+    samples = outlet.time_upstream  # [s], solver steps
+    assert samples.size > time_grid.size
+    assert samples[0] == time_grid[0] and samples[-1] == time_grid[-1]
+    assert np.all(np.diff(samples) > 0)
     mass_flow = outlet.y_inlet['mass_flow']  # [kg/s]
     np.testing.assert_allclose(
-        mass_flow, _constant_case(time_grid)['mass_flow'], rtol=SOLVER_RTOL)
+        mass_flow, _constant_case(samples)['mass_flow'], rtol=SOLVER_RTOL)
     # The flow rises during start-up, so the rows cannot be mixed up.
     assert np.all(np.diff(mass_flow) > 0)
     assert mass_flow[-1] == outlet.mass_flow
     mass_frac = outlet.y_inlet['mass_frac']  # [-]
-    assert mass_frac.shape == (4, 5)
+    assert mass_frac.shape == (samples.size, 5)
     # A stream replaces a zero fraction by the machine epsilon.
-    np.testing.assert_allclose(mass_frac, np.tile(CHARGE_FRACTIONS, (4, 1)),
-                               rtol=0.0, atol=1e-15)
+    np.testing.assert_allclose(
+        mass_frac, np.tile(CHARGE_FRACTIONS, (samples.size, 1)),
+        rtol=0.0, atol=1e-15)
     assert outlet.y_upstream is outlet.y_inlet
     # The profiles are copies: the result cannot be changed through them.
     mass_flow[0] = -1.0
